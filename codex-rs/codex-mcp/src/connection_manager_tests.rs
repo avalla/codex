@@ -1197,13 +1197,12 @@ async fn assert_elicitation_declined_with_reviewer_calls(
 async fn assert_requested_user_input_is_declined(
     approval_policy: AskForApproval,
     permission_profile: PermissionProfile,
-    router: ElicitationRequestRouter,
 ) {
     let manager = ElicitationRequestManager::new(
         test_elicitation_config("server", approval_policy, permission_profile),
         /*reviewer*/ None,
         /*lifecycle*/ None,
-        router,
+        full_access_form_input_enabled_router(),
     );
     let (tx_event, rx_event) = async_channel::bounded(1);
     let sender = manager.make_sender(
@@ -1238,18 +1237,6 @@ async fn assert_requested_user_input_is_declined(
         },
     );
     assert!(rx_event.try_recv().is_err());
-}
-
-#[tokio::test]
-async fn disabled_permissions_do_not_surface_user_input_when_auto_denied() {
-    let router = full_access_form_input_enabled_router();
-    router.set_auto_deny(/*auto_deny*/ true);
-    assert_requested_user_input_is_declined(
-        AskForApproval::Never,
-        PermissionProfile::Disabled,
-        router,
-    )
-    .await;
 }
 
 #[tokio::test]
@@ -1393,12 +1380,8 @@ async fn disabled_permissions_decline_requested_user_input_with_approval_metadat
 
 #[tokio::test]
 async fn restricted_never_policy_does_not_surface_requested_user_input() {
-    assert_requested_user_input_is_declined(
-        AskForApproval::Never,
-        PermissionProfile::default(),
-        full_access_form_input_enabled_router(),
-    )
-    .await;
+    assert_requested_user_input_is_declined(AskForApproval::Never, PermissionProfile::default())
+        .await;
 }
 
 #[tokio::test]
@@ -1412,7 +1395,6 @@ async fn granular_policy_does_not_surface_requested_user_input() {
             mcp_elicitations: false,
         }),
         PermissionProfile::Disabled,
-        full_access_form_input_enabled_router(),
     )
     .await;
 }
@@ -2719,13 +2701,13 @@ async fn hard_refresh_keeps_client_catalog_local_when_shared_cache_loses_race() 
     let config_for_refresh = config.clone();
     let refresh_a = tokio::spawn(async move {
         manager_a_for_refresh
-            .refresh_codex_apps_client_catalog(&config_for_refresh)
+            .refresh_codex_apps_client_catalog(&config_for_refresh, || Some(()))
             .await
     });
     list_started.notified().await;
     manager_b.refresh_codex_apps_tools_for_discovery().await?;
     release_list.notify_one();
-    let snapshot_a = refresh_a.await??;
+    let snapshot_a = refresh_a.await??.expect("Apps catalog was published");
     assert_eq!(
         snapshot_a
             .tools
@@ -2755,7 +2737,10 @@ async fn hard_refresh_keeps_client_catalog_local_when_shared_cache_loses_race() 
         .tool_filter
         .disabled
         .insert("b_only".to_string());
-    let snapshot_b = manager_b.refresh_codex_apps_client_catalog(&config).await?;
+    let snapshot_b = manager_b
+        .refresh_codex_apps_client_catalog(&config, || Some(()))
+        .await?
+        .expect("Apps catalog was published");
     assert_eq!(
         (
             snapshot_b
@@ -5761,6 +5746,7 @@ async fn apps_catalog_broadcast_restores_equivalent_calls() -> anyhow::Result<()
     catalog
         .refresh(
             || async { Ok((snapshot.tools.to_vec(), None, ())) },
+            || Some(()),
             |tools, _, ()| store_current_tools(&context, tools.to_vec()),
         )
         .await?;
@@ -5819,6 +5805,7 @@ async fn apps_catalog_broadcast_survives_an_older_local_refresh() -> anyhow::Res
     catalog
         .refresh(
             || async { Ok((Vec::new(), None, older_ticket)) },
+            || Some(()),
             |tools, _, ticket| {
                 context
                     .publish_runtime_if_newest_accepted(
@@ -5877,7 +5864,11 @@ async fn refreshed_catalog_follows_reused_client_without_mutating_old_bindings()
     let startup_tools = vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "startup")];
     client
         .tool_catalog
-        .refresh(|| async { Ok((startup_tools, None, ())) }, |_, _, ()| {})
+        .refresh(
+            || async { Ok((startup_tools, None, ())) },
+            || Some(()),
+            |_, _, ()| {},
+        )
         .await?;
     let old_binding = capture_binding(&previous).await;
     let old_tools = serde_json::to_value(old_binding.tools())?;

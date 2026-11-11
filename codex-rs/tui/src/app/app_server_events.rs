@@ -63,44 +63,6 @@ impl App {
         }
     }
 
-    pub(super) fn refresh_mcp_startup_expected_servers_from_config(&mut self) {
-        let configured_servers = self.config.mcp_servers.get();
-        let is_subagent = self
-            .current_displayed_thread_id()
-            .zip(self.primary_thread_id)
-            .is_some_and(|(thread_id, primary_thread_id)| {
-                self.agent_navigation.is_parent_owned(thread_id)
-                    || (thread_id != primary_thread_id
-                        && !self.side_threads.contains_key(&thread_id))
-            });
-        if is_subagent || !matches!(self.app_server_target, crate::AppServerTarget::Embedded) {
-            // Shared app servers only send startup updates after subscription and may
-            // have different configured servers. Subagents can start deferred servers
-            // individually. In both cases, wait only for the startups we observe.
-            self.chat_widget.track_reported_mcp_startup_servers();
-            return;
-        }
-
-        let enabled_servers = configured_servers
-            .iter()
-            .filter(|(_, server)| server.enabled);
-        // Plugins can contribute lazy servers outside the explicit configuration.
-        if self
-            .config
-            .features
-            .enabled(codex_features::Feature::McpLazyStdioStartup)
-        {
-            self.chat_widget.set_initial_mcp_startup_expected_servers(
-                enabled_servers
-                    .filter(|(_, server)| !server.can_defer_stdio_startup())
-                    .map(|(name, _)| name.clone()),
-            );
-        } else {
-            self.chat_widget
-                .set_mcp_startup_expected_servers(enabled_servers.map(|(name, _)| name.clone()));
-        }
-    }
-
     pub(super) async fn handle_app_server_event(
         &mut self,
         app_server_client: &AppServerSession,
@@ -112,7 +74,6 @@ impl App {
                     skipped,
                     "app-server event consumer lagged; dropping ignored events"
                 );
-                self.refresh_mcp_startup_expected_servers_from_config();
                 self.chat_widget.finish_mcp_startup_after_lag();
                 if let Some(task) = self.agents_overview.refresh_task.take() {
                     task.abort();
@@ -265,9 +226,9 @@ impl App {
             return;
         }
         // Hidden helper threads must not enter visible thread routing or overview refreshes.
-        if let ServerNotificationThreadTarget::Thread(thread_id) =
-            server_notification_thread_target(&notification)
-            && let Some(sender) = self.temporary_structured_requests.get(&thread_id)
+        let target = server_notification_thread_target(&notification);
+        if let ServerNotificationThreadTarget::Thread(thread_id) = target
+            && let Some((_, sender)) = self.temporary_structured_requests.get(&thread_id)
         {
             if matches!(
                 &notification,
@@ -354,9 +315,6 @@ impl App {
                                 || self.chat_widget.has_pending_protected_request();
                     }
                 }
-            }
-            ServerNotification::McpServerStatusUpdated(_) => {
-                self.refresh_mcp_startup_expected_servers_from_config();
             }
             ServerNotification::McpServerOauthLoginCompleted(notification) => {
                 // The start response identifies the new attempt. Hold completions until then
@@ -492,8 +450,16 @@ impl App {
             _ => {}
         }
 
-        match server_notification_thread_target(&notification) {
+        match target {
             ServerNotificationThreadTarget::Thread(thread_id) => {
+                if self.saved_openings.observe(
+                    app_server_client.backend_id(),
+                    thread_id,
+                    self.thread_event_channels.get(&thread_id),
+                    &notification,
+                ) {
+                    return;
+                }
                 if self.current_displayed_thread_id() != Some(thread_id)
                     && let ServerNotification::ItemCompleted(item) = &notification
                     && let ThreadItemPayload::UserMessage {
@@ -631,9 +597,16 @@ impl App {
     ) {
         let request = &buffered_request.request;
         let thread_id = server_request_thread_id(request);
-        if thread_id
-            .is_some_and(|thread_id| self.temporary_structured_requests.contains_key(&thread_id))
+        if let Some((kind, _)) =
+            thread_id.and_then(|id| self.temporary_structured_requests.get(&id))
         {
+            // Managed policy can allow a title turn to ask a question. Keep it on
+            // the hidden thread until the structured turn times out, as on desktop.
+            if *kind == crate::temporary_structured_request::TemporaryThreadKind::Title
+                && matches!(request, ServerRequest::ToolRequestUserInput { params, .. } if params.is_blocking)
+            {
+                return;
+            }
             self.reject_unsupported_app_server_request(
                 super::app_server_requests::UnsupportedAppServerRequest {
                     request_id: request.id().clone(),
