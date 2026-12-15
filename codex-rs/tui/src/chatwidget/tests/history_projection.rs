@@ -19,6 +19,7 @@ async fn older_tool_projection_matches_initial_replay() {
         script_path: None,
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: None,
         command: command.to_string(),
         cwd: chat.config.cwd.clone().into(),
         process_id: None,
@@ -45,6 +46,7 @@ async fn older_tool_projection_matches_initial_replay() {
             script_path: None,
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             command: command.clone(),
             cwd: chat.config.cwd.clone().into(),
             process_id: None,
@@ -77,6 +79,7 @@ async fn older_tool_projection_matches_initial_replay() {
             });
         }
         items.push(AppServerThreadItemPayload::McpToolCall {
+            environment_id: None,
             id: id.to_string(),
             server: server.to_string(),
             tool: "js".to_string(),

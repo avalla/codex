@@ -1,7 +1,13 @@
 //! Reconcile user-authored pins independently of model-authored working memory.
-use super::{PreviousSectionState, SectionTransition, WorldStateSection, WorldStateUpdate};
+use super::PreviousSectionState;
+use super::SectionTransition;
+use super::WorldStateSection;
+use super::WorldStateUpdate;
 use crate::context::ContextualUserFragment;
-use codex_protocol::models::{ContentItem, ContentItemKind, ContentItemMetadata, input_text};
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::ContentItemMetadata;
+use codex_protocol::models::input_text;
 
 pub(crate) struct SessionConstraintsState(pub(crate) Vec<String>);
 

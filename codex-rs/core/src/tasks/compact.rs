@@ -9,9 +9,7 @@ use crate::session::turn_context::TurnContext;
 use crate::state::TaskKind;
 use codex_features::Feature;
 use codex_model_provider::RemoteCompactionSupport;
-use codex_protocol::error::CodexErrorDetails;
-use codex_protocol::protocol::CodexErrorInfo;
-use codex_protocol::user_input::UserInput;
+use codex_user_input::ResolvedUserInput;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, Default)]
@@ -42,6 +40,7 @@ impl SessionTask for CompactTask {
         );
         // Preparation errors must reach the task runner, which reports them to the client.
         session.emit_turn_started(&ctx, TaskKind::Compact).await;
+        session.check_rollout_budget()?;
         let step_context = session
             .capture_step_context(Arc::clone(&ctx), &cancellation_token)
             .await?;
@@ -55,10 +54,13 @@ impl SessionTask for CompactTask {
             .get::<crate::compact::SelectiveCompaction>()
             .is_some()
         {
-            let input = vec![UserInput::Text {
-                text: crate::compact::SUMMARIZATION_PROMPT.to_string(),
-                text_elements: Vec::new(),
-            }];
+            let input = vec![ResolvedUserInput::text(
+                ctx.config
+                    .compact_prompt
+                    .as_deref()
+                    .unwrap_or(crate::compact::SUMMARIZATION_PROMPT)
+                    .to_owned(),
+            )];
             crate::compact::run_compact_task(session, step_context, world_state, input).await?;
             return Ok(None);
         }
@@ -73,6 +75,8 @@ impl SessionTask for CompactTask {
             return Ok(None);
         }
         if ctx.config.features.enabled(Feature::TokenBudget) && !crate::clm::enabled(&ctx) {
+            // Preparing the context may wait; this reset never sends a model request.
+            session.check_rollout_budget()?;
             crate::compact_token_budget::run_manual_compact_task(
                 session,
                 step_context,
@@ -102,26 +106,23 @@ impl SessionTask for CompactTask {
                     "local",
                     /*manual*/ true,
                 );
-                let input = vec![UserInput::Text {
-                    text: ctx
-                        .config
+                let input = vec![ResolvedUserInput::text(
+                    ctx.config
                         .compact_prompt
                         .as_deref()
                         .unwrap_or(crate::compact::SUMMARIZATION_PROMPT)
                         .to_string(),
-                    // Compaction prompt is synthesized; no UI element ranges to preserve.
-                    text_elements: Vec::new(),
-                }];
+                )];
                 crate::compact::run_compact_task(session.clone(), step_context, world_state, input)
                     .await
             }
         };
         if let Err(err) = result {
-            if matches!(err.details(), CodexErrorDetails::TurnAborted) {
+            if super::ends_turn_as_interrupted(&err) {
                 return Err(err);
             }
             let error = err.to_codex_protocol_error();
-            if matches!(error, CodexErrorInfo::UsageLimitExceeded) {
+            if error.is_usage_limit() {
                 // Compaction already emitted the error; notify extensions without emitting it twice.
                 session
                     .emit_turn_error_lifecycle(ctx.as_ref(), error, err.details())

@@ -1,6 +1,7 @@
-//! Resolve a native helper's saved Daybreak choice once, before its turn starts.
+//! Resolve a helper or goal's saved Daybreak choice once, before its turn starts.
 //! The existing turn program then travels with normal and compaction requests.
 use super::Enrollment;
+use super::SavedChoiceSource;
 use super::SavedIntent;
 use super::eligible_owner;
 use super::saved_choice;
@@ -10,12 +11,13 @@ use codex_features::Feature;
 use codex_login::AuthOwner;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
+use codex_protocol::openai_models::ModelAccessPrograms;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::SavedDaybreakChoice;
 use codex_protocol::turn_input::CyberAccessProgram;
 
-const ACCOUNT_CHANGED: &str =
-    "The account for this subagent's saved Daybreak choice has changed. Start a new subagent.";
+pub(super) const ACCOUNT_CHANGED: &str =
+    "The account for this thread's saved Daybreak choice has changed.";
 
 /// An implicit program stays bound to the account whose choice selected it.
 pub(crate) struct SavedProgramResolution(Result<AuthOwner, String>);
@@ -27,6 +29,19 @@ impl SavedProgramResolution {
             Ok(_) => Err(CodexErr::InvalidRequest(ACCOUNT_CHANGED.to_owned())),
             Err(error) => Err(CodexErr::InvalidRequest(error.clone())),
         }
+    }
+}
+
+/// The sending turn's account-bound selection, used only if the child's catalog is missing.
+pub(crate) struct InheritedProgram(CyberAccessProgram);
+
+impl InheritedProgram {
+    pub(crate) fn from_turn(turn: &TurnContext) -> Option<Self> {
+        // Only reuse a selection made from the very intent passed to the child.
+        // An explicit override has independent, turn-scoped semantics.
+        turn.extension_data.get::<SavedIntent>()?;
+        turn.extension_data.get::<SavedProgramResolution>()?;
+        turn.cyber_access_program.map(Self)
     }
 }
 
@@ -43,11 +58,22 @@ pub(crate) fn explicit_program_for_spawn(turn: &TurnContext) -> Option<CyberAcce
     }
 }
 
-/// The chat account at admission, captured before preparing the new turn.
-pub(crate) struct HelperTurnAdmission(pub(crate) AuthOwner);
+/// The credential owner at admission, captured before preparing the new turn.
+#[derive(Clone)]
+pub(crate) struct DaybreakTurnAdmission {
+    owner: AuthOwner,
+    source: SavedChoiceSource,
+}
 
-impl HelperTurnAdmission {
-    pub(crate) fn capture(session: &Session) -> Option<Self> {
+impl DaybreakTurnAdmission {
+    pub(crate) fn for_goal(session: &Session) -> Option<Self> {
+        Some(Self {
+            owner: eligible_owner(session)?,
+            source: SavedChoiceSource::Goal,
+        })
+    }
+
+    pub(crate) fn for_helper(session: &Session) -> Option<Self> {
         let enrollment = session.services.thread_extension_data.get::<Enrollment>()?;
         if *enrollment != Enrollment::NativeHelper {
             return None;
@@ -60,10 +86,14 @@ impl HelperTurnAdmission {
                     .get::<SavedIntent>()?;
                 (!inherited.owner.is_current()).then(|| inherited.owner.clone())
             })
-            .map(Self)
+            .map(|owner| Self {
+                owner,
+                source: SavedChoiceSource::Helper,
+            })
     }
 
     pub(crate) async fn capture_intent(&self, session: &Session, turn: &mut TurnContext) {
+        let mut fallback = None;
         if !turn
             .config
             .features
@@ -77,29 +107,44 @@ impl HelperTurnAdmission {
         {
             return;
         }
-        let (choice, owner) = match saved_choice(session).await {
-            Ok(Some(enabled)) => (Ok(SavedDaybreakChoice::from(Some(enabled))), self.0.clone()),
+        // Goals follow the foreground model rule. A helper's own saved choice stays strict.
+        let programs = turn.model_info().available_access_programs.as_ref();
+        let required = self.source == SavedChoiceSource::Goal
+            && programs.is_some_and(ModelAccessPrograms::requires_daybreak);
+        let (choice, owner) = match saved_choice(session, self.source).await {
+            Ok(_) if required => (Ok(SavedDaybreakChoice::On), self.owner.clone()),
+            Ok(Some(enabled)) => (
+                Ok(SavedDaybreakChoice::from(Some(enabled))),
+                self.owner.clone(),
+            ),
             Ok(None) => {
                 let Some(inherited) = session.services.thread_extension_data.get::<SavedIntent>()
                 else {
                     return;
                 };
+                if turn.model_info().available_access_programs.is_none() {
+                    fallback = session
+                        .services
+                        .thread_extension_data
+                        .get::<InheritedProgram>()
+                        .map(|program| program.0);
+                }
                 (inherited.choice.clone(), inherited.owner.clone())
             }
             Err(_) if turn.cyber_access_program.is_some() => return,
-            Err(error) => (Err(error), self.0.clone()),
+            Err(error) => (Err(error), self.owner.clone()),
         };
         if turn.cyber_access_program.is_none() {
-            let resolution = if owner != self.0 || eligible_owner(session).as_ref() != Some(&self.0)
-            {
-                Err(ACCOUNT_CHANGED.to_owned())
-            } else {
-                choice
-                    .clone()
-                    .and_then(|choice| select_program(turn.model_info(), choice))
-            };
+            let resolution =
+                if owner != self.owner || eligible_owner(session).as_ref() != Some(&self.owner) {
+                    Err(ACCOUNT_CHANGED.to_owned())
+                } else {
+                    choice
+                        .clone()
+                        .and_then(|choice| select_program(turn.model_info(), choice))
+                };
             let bound_owner = resolution.map(|program| {
-                turn.cyber_access_program = program;
+                turn.cyber_access_program = program.or(fallback);
                 owner.clone()
             });
             turn.extension_data
@@ -140,7 +185,6 @@ pub(crate) fn select_program(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codex_protocol::openai_models::ModelAccessPrograms;
 
     #[test]
     fn missing_metadata_and_unset_choice_preserve_implicit_selection() {
@@ -151,7 +195,10 @@ mod tests {
         model.available_access_programs = None;
         assert_eq!(select_program(&model, SavedDaybreakChoice::Off), Ok(None));
         for cyber in [vec![], vec![CyberAccessProgram::DaybreakRed]] {
-            model.available_access_programs = Some(ModelAccessPrograms { cyber });
+            model.available_access_programs = Some(ModelAccessPrograms {
+                cyber,
+                daybreak_availability: Default::default(),
+            });
             assert_eq!(select_program(&model, SavedDaybreakChoice::Unset), Ok(None));
             assert!(
                 select_program(&model, SavedDaybreakChoice::Off)

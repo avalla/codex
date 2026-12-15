@@ -2,15 +2,20 @@
 //! Each request opens a fixed document snapshot. No server-requested edits run.
 
 use crate::session::session::Session;
-use crate::session::turn_context::{TurnContext, TurnEnvironment};
-use anyhow::{Context, bail};
+use crate::session::turn_context::TurnContext;
+use crate::session::turn_context::TurnEnvironment;
+use anyhow::Context;
+use anyhow::bail;
 use codex_config::config_toml::LanguageServerConfig;
-use codex_exec_server::{
-    ExecOutputStream, ExecParams, ExecProcess, ExecProcessEvent, ExecProcessEventReceiver,
-    ProcessId,
-};
+use codex_exec_server::ExecOutputStream;
+use codex_exec_server::ExecParams;
+use codex_exec_server::ExecProcess;
+use codex_exec_server::ExecProcessEvent;
+use codex_exec_server::ExecProcessEventReceiver;
+use codex_exec_server::ProcessId;
 use codex_utils_path_uri::PathUri;
-use serde_json::{Value, json};
+use serde_json::Value;
+use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -212,14 +217,13 @@ async fn query_inner(
         session,
         turn,
         Some(environment),
-        turn.network.clone(),
+        turn.network_for(environment.permission_profile()).cloned(),
         &environment.selection.environment_id,
         environment.permission_profile(),
         environment.config().network_policy.as_ref(),
         process_id.as_str(),
         None,
     )
-    .await
     .map_err(|error| anyhow::anyhow!("LSP network setup: {error:?}"))?;
     let network_proxy = if let Some(network) = &network {
         let (launch, _) =

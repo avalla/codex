@@ -1,15 +1,25 @@
-use crate::clm::{ContextNotes, MAX_NOTES_BYTES};
+use crate::clm::ContextNotes;
+use crate::clm::MAX_NOTES_BYTES;
 use crate::context::ContextualUserFragment;
 use crate::function_tool::FunctionCallError;
-use crate::tools::context::{
-    FunctionToolOutput, ToolInvocation, ToolOutput, ToolPayload, boxed_tool_output,
-};
-use crate::tools::registry::{CoreToolRuntime, ToolExecutor};
+use crate::tools::context::FunctionToolOutput;
+use crate::tools::context::ToolInvocation;
+use crate::tools::context::ToolOutput;
+use crate::tools::context::ToolPayload;
+use crate::tools::context::boxed_tool_output;
+use crate::tools::registry::CoreToolRuntime;
+use crate::tools::registry::ToolExecutor;
+use codex_code_mode::CodeModeToolResult;
 use codex_protocol::models::ResponseInputItem;
-use codex_thread_store::{
-    ItemSortKey, ListItemsParams, ListItemsPosition, SearchThreadOccurrencesParams, SortDirection,
-};
-use codex_tools::{JsonSchema, ResponsesApiTool, ToolName, ToolSpec};
+use codex_thread_store::ItemSortKey;
+use codex_thread_store::ListItemsParams;
+use codex_thread_store::ListItemsPosition;
+use codex_thread_store::SearchThreadOccurrencesParams;
+use codex_thread_store::SortDirection;
+use codex_tools::JsonSchema;
+use codex_tools::ResponsesApiTool;
+use codex_tools::ToolName;
+use codex_tools::ToolSpec;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -33,8 +43,12 @@ impl ToolOutput for ClmOutput {
             .to_response_item(call_id, payload)
     }
 
-    fn code_mode_result(&self, _payload: &ToolPayload) -> serde_json::Value {
-        self.0.clone()
+    fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
+        CodeModeToolResult::from(self.0.clone())
+    }
+
+    fn into_code_mode_result(self: Box<Self>, _payload: &ToolPayload) -> CodeModeToolResult {
+        CodeModeToolResult::from(self.0)
     }
 }
 
@@ -103,10 +117,7 @@ impl ToolExecutor<ToolInvocation> for ContextNotesHandler {
             })),
         )
     }
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             let args: NotesArgs = arguments(&invocation)?;
             let text = if let Some(text) = args.text {
@@ -192,10 +203,7 @@ impl ToolExecutor<ToolInvocation> for ContextHistoryHandler {
             None,
         )
     }
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             let args: HistoryArgs = arguments(&invocation)?;
             if args

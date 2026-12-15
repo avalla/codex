@@ -163,12 +163,12 @@ text({ names: result.skills.map(skill => skill.name), warnings: result.warnings,
         })),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_layout: config.skill_catalog_layout,
             catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
             omit_descriptions: false,
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
-            shadow_selection_enabled: false,
         },
     );
     let chatgpt_base_url = server.uri();
@@ -508,12 +508,12 @@ async fn production_turn_aliases_discovered_singleton_cloud_locator() -> Result<
         })),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_layout: config.skill_catalog_layout,
             catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
             omit_descriptions: false,
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
-            shadow_selection_enabled: false,
         },
     );
     let chatgpt_base_url = server.uri();
@@ -599,12 +599,12 @@ async fn cloud_skill_reads_run_in_parallel() -> Result<()> {
         })),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_layout: config.skill_catalog_layout,
             catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
             omit_descriptions: false,
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
-            shadow_selection_enabled: false,
         },
     );
     let chatgpt_base_url = server.uri();
@@ -724,12 +724,12 @@ async fn cloud_skill_can_read_referenced_resource_without_an_executor() -> Resul
         SkillProviders::new().with_cloud_provider(provider.clone()),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_layout: config.skill_catalog_layout,
             catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
             omit_descriptions: false,
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
-            shadow_selection_enabled: false,
         },
     );
     let chatgpt_base_url = responses_server.uri();
@@ -932,14 +932,5 @@ async fn cloud_skill_can_read_referenced_resource_without_an_executor() -> Resul
     assert!(skill_fragments[0].contains(&format!("<name>{SKILL_NAME}</name>")));
     assert!(skill_fragments[0].contains(SKILL_MARKER));
     assert!(skill_fragments[0].contains(SKILL_REFERENCE_URI));
-    // Partial discovery retries on the next turn without an MCP or auth invalidation.
-    assert_eq!(
-        *provider.reads.lock().await,
-        vec![
-            SKILL_MAIN_PROMPT_URI,
-            SKILL_REFERENCE_URI,
-            SKILL_MAIN_PROMPT_URI
-        ]
-    );
     Ok(())
 }

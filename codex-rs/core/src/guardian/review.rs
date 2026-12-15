@@ -3,8 +3,10 @@
 
 #[path = "review_request.rs"]
 mod request;
+pub(super) use request::PreparedApproval;
 pub(super) use request::ReviewAuthorization;
 
+use crate::guardian_review::ReviewRetrieval;
 use codex_analytics::GuardianApprovalRequestSource;
 use codex_analytics::GuardianReviewAnalyticsResult;
 use codex_core_plugins::PluginCommandAttribution;
@@ -47,7 +49,6 @@ use super::approval_request::guardian_request_turn_id;
 use super::approval_request::guardian_reviewed_action;
 use super::review_session::GuardianReviewSessionParams;
 use super::review_session::build_guardian_review_session_config;
-use codex_guardian_reviewer::guardian_output_schema;
 
 const GUARDIAN_PLUGIN_ATTRIBUTION_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -103,8 +104,11 @@ pub(crate) struct GuardianReviewOptions {
 
 pub(super) struct GuardianReviewSessionConfig {
     pub(super) spawn_config: crate::config::Config,
+    pub(super) reviewer_header_model: Option<String>,
     pub(super) node_repl_policy: GuardianNodeReplPolicy,
     review_model: ReviewModel,
+    deny_threshold_basis_points: Option<u16>,
+    default_reasoning_effort: Option<codex_protocol::openai_models::ReasoningEffort>,
 }
 
 /// Selects the thread's reviewer and leaves configuration resolution under the caller's deadline.
@@ -117,13 +121,14 @@ fn select_synchronous_reviewer(
 )> {
     Some((
         session.guardian_review_session()?,
-        guardian_review_session_config(session, context),
+        guardian_review_session_config(session, context, ReviewRetrieval::ConversationHistory),
     ))
 }
 
 pub(super) async fn guardian_review_session_config(
     session: &Session,
     context: &GuardianReviewContext,
+    retrieval: ReviewRetrieval,
 ) -> anyhow::Result<GuardianReviewSessionConfig> {
     let turn = context.turn();
     let network_proxy = session.services.network_proxy.load_full();
@@ -132,21 +137,47 @@ pub(super) async fn guardian_review_session_config(
         None => None,
     };
     let (review_model, guardian_model_info) =
-        super::reviewer_config::resolve_review_model(session, context).await;
+        super::reviewer_config::resolve_review_model(session, context).await?;
     let reviewer_config = session
         .services
         .thread_extension_data
         .get::<codex_guardian_reviewer::ReviewerConfig<crate::config::Config>>()
         .ok_or_else(|| anyhow::anyhow!("Guardian reviewer configuration is not installed"))?;
-    let model_messages = ResolvedModelMessages::from_model(&guardian_model_info);
+    let mut reviewer_config = (reviewer_config.0)(turn.config.as_ref())?;
+    let inference = super::GuardianInferenceContext::for_config(
+        &turn.config,
+        &session.services.thread_extension_data,
+    )?;
+    let (reasoning_summary, personality) = if let Some(inference) = inference {
+        inference.configure_reviewer(&mut reviewer_config);
+        (Default::default(), None)
+    } else {
+        (context.reasoning_summary, context.personality)
+    };
+    let managed_reviewer = super::reviewer_config::managed_reviewer(
+        context,
+        session.services.models_manager.as_ref(),
+        &guardian_model_info,
+    );
+    // A refresh can change the template and threshold without changing the reviewer slug.
+    let model_messages = ResolvedModelMessages::from_model(
+        managed_reviewer.as_ref().unwrap_or(&guardian_model_info),
+    );
+    let deny_threshold_basis_points = model_messages
+        .auto_review()
+        .deny_threshold_basis_points
+        .filter(|_| reviewer_config.allows_guardian_threshold(guardian_model_info.origin));
     let mut spawn_config = build_guardian_review_session_config(
-        (reviewer_config.0)(turn.config.as_ref())?,
+        reviewer_config,
         live_network_config,
         review_model.model.as_str(),
         review_model.reasoning_effort.clone(),
-        context.reasoning_summary,
-        context.personality,
+        reasoning_summary,
+        personality,
         model_messages,
+        deny_threshold_basis_points,
+        retrieval,
+        managed_reviewer.as_ref(),
     )?;
     if context.model_info.computer_use_review_required() {
         spawn_config
@@ -165,7 +196,12 @@ pub(super) async fn guardian_review_session_config(
     Ok(GuardianReviewSessionConfig {
         spawn_config,
         node_repl_policy: GuardianNodeReplPolicy::from_messages(model_messages),
+        reviewer_header_model: managed_reviewer
+            .filter(|reviewer| reviewer.slug != review_model.default_review_model_id)
+            .map(|reviewer| reviewer.slug),
+        deny_threshold_basis_points,
         review_model,
+        default_reasoning_effort: guardian_model_info.default_reasoning_level.clone(),
     })
 }
 
@@ -194,61 +230,48 @@ impl ReviewInput {
         GuardianReviewSessionParams {
             parent_session: self.session,
             parent_history: self.history,
-            reasoning_summary: self.context.reasoning_summary,
-            personality: self.context.personality,
             parent_context: self.context,
             spawn_config: config.spawn_config,
+            reviewer_header_model: config.reviewer_header_model,
             node_repl_policy: config.node_repl_policy,
             request: self.request,
             category,
             reasons: self.reasons,
             authorization: options.authorization,
-            schema: guardian_output_schema(),
+            deny_threshold_basis_points: config.deny_threshold_basis_points,
             review_model: config.review_model,
             external_cancel: options.external_cancel,
             deadline: options.deadline,
         }
     }
 
-    /// Assess the supplied request in a fresh reviewer without publishing a live approval.
-    pub(super) async fn assess_isolated(
+    /// Assess the recorded call in a Guardian session separate from the actor.
+    /// The parent can reuse that session across calls.
+    /// The caller enforces the deadline and cancellation during setup.
+    pub(super) async fn assess_with_transcript_reviewer(
         self,
         deadline: ReviewDeadline,
         cancellation: &CancellationToken,
     ) -> Result<GuardianAssessment, GuardianReviewError> {
-        let review = async {
-            let (pool, config) = select_synchronous_reviewer(&self.session, &self.context)
-                .ok_or_else(|| {
-                    GuardianReviewError::session(anyhow::anyhow!(
-                        "Guardian reviewer is unavailable"
-                    ))
-                })?;
-            let config = config.await.map_err(GuardianReviewError::prompt_build)?;
-            let category = self.request.guardian_scope();
-            let params = self.into_params(
-                config,
-                category,
-                ReviewAttemptOptions {
-                    authorization: None,
-                    external_cancel: Some(cancellation.clone()),
-                    deadline,
-                },
-            );
-            let prepared = super::review_session::prepare_review(params)
-                .await
-                .map_err(GuardianReviewError::prompt_build)?;
-            Ok::<_, GuardianReviewError>(pool.review_isolated(&prepared).await.0)
-        };
-        let outcome = match run_before_review_deadline(
-            deadline,
-            Some(cancellation),
-            Box::pin(review),
-        )
-        .await
-        {
-            Ok(result) => result?,
-            Err(interruption) => interruption,
-        };
+        let (pool, config) =
+            select_synchronous_reviewer(&self.session, &self.context).ok_or_else(|| {
+                GuardianReviewError::session(anyhow::anyhow!("Guardian reviewer is unavailable"))
+            })?;
+        let config = config.await.map_err(GuardianReviewError::prompt_build)?;
+        let category = self.request.guardian_scope();
+        let params = self.into_params(
+            config,
+            category,
+            ReviewAttemptOptions {
+                authorization: None,
+                external_cancel: Some(cancellation.clone()),
+                deadline,
+            },
+        );
+        let (outcome, _) = Box::pin(super::review_session::run_guardian_review_session(
+            pool, params,
+        ))
+        .await;
         outcome.into_assessment()
     }
 }

@@ -5,7 +5,6 @@ use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::SandboxMode;
-use codex_app_server_protocol::SandboxPolicy;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadSource;
@@ -178,7 +177,7 @@ pub(crate) async fn start_temporary_thread(
                 "temporary structured thread did not preserve permission profile {expected_profile}"
             ));
         }
-    } else if !matches!(response.sandbox, SandboxPolicy::ReadOnly { .. }) {
+    } else if !crate::app_server_session::thread_started_with_read_only_sandbox(&response) {
         unsubscribe_temporary_thread(request_handle, response.thread.id).await;
         return Err(eyre!(
             "temporary structured thread did not start with read-only permissions"

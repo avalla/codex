@@ -8,6 +8,8 @@ use crate::state::NetworkProxyState;
 use anyhow::Result;
 use chrono::SecondsFormat;
 use chrono::Utc;
+pub use codex_network_policy_types::NetworkDecisionSource;
+pub use codex_network_policy_types::NetworkPolicyDecision;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -22,7 +24,8 @@ const POLICY_REASON_ALLOW: &str = "allow";
 const DEFAULT_METHOD: &str = "none";
 const DEFAULT_CLIENT_ADDRESS: &str = "unknown";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NetworkProtocol {
     Http,
     HttpsConnect,
@@ -58,42 +61,6 @@ impl NetworkProtocol {
             Self::HttpsConnect => "https_connect",
             Self::Socks5Tcp => "socks5_tcp",
             Self::Socks5Udp => "socks5_udp",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum NetworkPolicyDecision {
-    Deny,
-    Ask,
-}
-
-impl NetworkPolicyDecision {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Deny => "deny",
-            Self::Ask => "ask",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum NetworkDecisionSource {
-    BaselinePolicy,
-    ModeGuard,
-    ProxyState,
-    Decider,
-}
-
-impl NetworkDecisionSource {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::BaselinePolicy => "baseline_policy",
-            Self::ModeGuard => "mode_guard",
-            Self::ProxyState => "proxy_state",
-            Self::Decider => "decider",
         }
     }
 }
@@ -681,7 +648,6 @@ mod tests {
     use crate::runtime::ConfigState;
     use crate::runtime::NetworkProxyAuditMetadata;
     use crate::state::NetworkProxyConstraints;
-    use crate::state::build_config_state;
     use crate::state::network_proxy_state_for_policy;
     use pretty_assertions::assert_eq;
     use std::sync::Arc;
@@ -718,7 +684,7 @@ mod tests {
             ..NetworkProxyConfig::default()
         };
         let config = network;
-        let state = build_config_state(
+        let state = ConfigState::new(
             config,
             NetworkProxyConstraints::default(),
             crate::Platform::native(),
@@ -875,7 +841,9 @@ mod tests {
             network.set_allowed_domains(vec!["example.com".to_string()]);
             network
         });
-        state.register_execution("token-baseline-allow", "local", "execution-baseline-allow");
+        state
+            .register_execution("token-baseline-allow", "local", "execution-baseline-allow")
+            .expect("unique token");
         let state = state
             .for_execution_token("token-baseline-allow")
             .expect("expected registered execution");
@@ -916,7 +884,9 @@ mod tests {
             network.set_denied_domains(vec!["blocked.com".to_string()]);
             network
         });
-        state.register_execution("token-baseline-deny", "local", "execution-baseline-deny");
+        state
+            .register_execution("token-baseline-deny", "local", "execution-baseline-deny")
+            .expect("unique token");
         let state = state
             .for_execution_token("token-baseline-deny")
             .expect("expected registered execution");

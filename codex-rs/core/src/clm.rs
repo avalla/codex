@@ -10,9 +10,11 @@ use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use codex_features::Feature;
 use codex_history::ResponseItemEnvelope;
-use codex_protocol::models::{
-    ContentItem, ContentItemKind, ContentItemMetadata, ResponseItem, input_text,
-};
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::ContentItemMetadata;
+use codex_protocol::models::ResponseItem;
+use codex_protocol::models::input_text;
 use std::collections::HashMap;
 use std::sync::Arc;
 

@@ -268,7 +268,7 @@ mod tests {
             .unwrap()
             .services
             .thread_store = std::sync::Arc::new(codex_thread_store::LocalThreadStore::new(
-            codex_thread_store::LocalThreadStoreConfig::from_config(&config),
+            codex_thread_store::LocalThreadStoreConfig::from_config(config.as_ref()),
             Some(runtime),
         ));
         let record = VerificationRecord {
