@@ -4,6 +4,8 @@ mod collaboration_mode;
 mod command_sessions;
 mod compact_permissions;
 mod context_window_guidance;
+mod session_constraints;
+pub(crate) use session_constraints::SessionConstraintsState;
 mod environment;
 mod environments_instructions;
 mod managed_developer_instructions;

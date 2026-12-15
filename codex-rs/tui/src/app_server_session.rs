@@ -1713,9 +1713,17 @@ impl AppServerSession {
         record: &mut codex_protocol::continuity::HandoffRecord,
     ) -> Result<()> {
         use codex_protocol::continuity::{VERIFICATION_ATTACHMENT_TYPE, VerificationRecord};
-        let mut evidence = self
-            .continuity_attachments(record.source_thread_id)
-            .await?
+        let attachments = self.continuity_attachments(record.source_thread_id).await?;
+        record.user_constraints = codex_protocol::continuity::SessionConstraints::latest(
+            attachments
+                .iter()
+                .filter(|a| {
+                    a.attachment_type == codex_protocol::continuity::CONSTRAINTS_ATTACHMENT_TYPE
+                })
+                .map(|a| &a.payload),
+        )
+        .map_err(color_eyre::eyre::Report::msg)?;
+        let mut evidence = attachments
             .into_iter()
             .filter(|attachment| attachment.attachment_type == VERIFICATION_ATTACHMENT_TYPE)
             .filter_map(|attachment| {
@@ -1744,6 +1752,7 @@ impl AppServerSession {
             .map_err(|error| color_eyre::eyre::eyre!(error))?;
         self.save_continuity_attachment(
             record.source_thread_id,
+            codex_protocol::continuity::HANDOFF_ATTACHMENT_TYPE,
             &record.id,
             serde_json::to_value(record)?,
         )
@@ -1755,8 +1764,13 @@ impl AppServerSession {
         destination: ThreadId,
         record: &codex_protocol::continuity::HandoffRecord,
     ) -> Result<()> {
+        if !record.user_constraints.items.is_empty() {
+            self.save_session_constraints(destination, &record.user_constraints.items)
+                .await?;
+        }
         self.save_continuity_attachment(
             destination,
+            codex_protocol::continuity::HANDOFF_ATTACHMENT_TYPE,
             &record.id,
             serde_json::json!({
                 "schema_version": 1,
@@ -1767,9 +1781,59 @@ impl AppServerSession {
         .await
     }
 
+    /// Persists `items` as a new, strictly higher revision of the user's session pins,
+    /// then removes every other constraints record (older, conflicting or malformed),
+    /// so a write always leaves exactly one authoritative revision.
+    pub(crate) async fn save_session_constraints(
+        &mut self,
+        thread_id: ThreadId,
+        items: &[String],
+    ) -> Result<codex_protocol::continuity::SessionConstraints> {
+        use codex_protocol::continuity::{CONSTRAINTS_ATTACHMENT_TYPE, SessionConstraints};
+        let existing: Vec<_> = self
+            .continuity_attachments(thread_id)
+            .await?
+            .into_iter()
+            .filter(|a| a.attachment_type == CONSTRAINTS_ATTACHMENT_TYPE)
+            .collect();
+        let constraints = SessionConstraints {
+            schema_version: 1,
+            revision: SessionConstraints::next_revision(existing.iter().map(|a| &a.payload)),
+            items: items.to_vec(),
+        };
+        constraints
+            .validate()
+            .map_err(|error| color_eyre::eyre::eyre!(error))?;
+        let identity = format!("revision-{}", constraints.revision);
+        self.save_continuity_attachment(
+            thread_id,
+            CONSTRAINTS_ATTACHMENT_TYPE,
+            &identity,
+            serde_json::to_value(&constraints)?,
+        )
+        .await?;
+        for old in existing.into_iter().filter(|a| a.identity_key != identity) {
+            let request_id = self.next_request_id();
+            let _: codex_app_server_protocol::ThreadAttachmentRemoveResponse = self
+                .request_handle
+                .request_typed(ClientRequest::ThreadAttachmentRemove {
+                    request_id,
+                    params: codex_app_server_protocol::ThreadAttachmentRemoveParams {
+                        thread_id: thread_id.to_string(),
+                        attachment_type: CONSTRAINTS_ATTACHMENT_TYPE.to_string(),
+                        identity_key: old.identity_key,
+                    },
+                })
+                .await
+                .wrap_err("failed to remove superseded session pins")?;
+        }
+        Ok(constraints)
+    }
+
     async fn save_continuity_attachment(
         &mut self,
         thread_id: ThreadId,
+        attachment_type: &str,
         identity_key: &str,
         payload: serde_json::Value,
     ) -> Result<()> {
@@ -1780,16 +1844,17 @@ impl AppServerSession {
                 request_id,
                 params: codex_app_server_protocol::ThreadAttachmentAddParams {
                     thread_id: thread_id.to_string(),
-                    attachment_type: codex_protocol::continuity::HANDOFF_ATTACHMENT_TYPE
-                        .to_string(),
+                    attachment_type: attachment_type.to_string(),
                     identity_key: identity_key.to_string(),
                     payload: payload.clone(),
                 },
             })
             .await
-            .wrap_err("failed to persist handoff attachment")?;
+            .wrap_err_with(|| format!("failed to persist {attachment_type} attachment"))?;
         if response.attachment.payload != payload {
-            color_eyre::eyre::bail!("handoff identity already exists with different content");
+            color_eyre::eyre::bail!(
+                "{attachment_type} identity already exists with different content"
+            );
         }
         Ok(())
     }

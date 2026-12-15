@@ -42,6 +42,7 @@ pub enum SlashCommand {
     Handoff,
     Checks,
     Context,
+    Pin,
     Timeline,
     Config,
     Recap,
@@ -107,6 +108,7 @@ impl SlashCommand {
             SlashCommand::Recap => "summarize the current conversation now",
             SlashCommand::Checks => "show saved runtime check results and workspace freshness",
             SlashCommand::Context => "inspect context usage and compaction limits",
+            SlashCommand::Pin => "manage persistent user instructions: list, add, remove, clear",
             SlashCommand::Timeline => "inspect handoff links and fork ancestry",
             SlashCommand::Review => "review my current changes and find issues",
             SlashCommand::Rename => "rename the current thread",
@@ -183,6 +185,7 @@ impl SlashCommand {
         matches!(
             self,
             SlashCommand::Review
+                | SlashCommand::Pin
                 | SlashCommand::Compact
                 | SlashCommand::Model
                 | SlashCommand::Permissions
@@ -268,6 +271,7 @@ impl SlashCommand {
             | SlashCommand::Init
             | SlashCommand::Compact
             | SlashCommand::Handoff
+            | SlashCommand::Pin
             | SlashCommand::Recap
             | SlashCommand::Export
             | SlashCommand::Keymap

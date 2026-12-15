@@ -186,8 +186,136 @@ impl App {
     }
 }
 
+/// Result of parsing `/pin` arguments against the currently stored pins.
+#[derive(Debug, PartialEq, Eq)]
+enum PinAction {
+    List,
+    Save { items: Vec<String>, message: String },
+}
+
+/// `current` is the stored pin list, or the reason it could not be read. Only `list`
+/// and `clear` work on an unreadable list, so a broken record can always be replaced.
+fn parse_pin_command(
+    current: &Result<Vec<String>, String>,
+    args: &str,
+) -> Result<PinAction, String> {
+    let args = args.trim();
+    let (verb, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+    let rest = rest.trim();
+    match verb {
+        "" | "list" if rest.is_empty() => Ok(PinAction::List),
+        "clear" if rest.is_empty() => Ok(PinAction::Save {
+            items: Vec::new(),
+            message: "Removed all session pins.".into(),
+        }),
+        "add" if !rest.is_empty() => {
+            let mut items = current.clone()?;
+            items.push(rest.to_string());
+            Ok(PinAction::Save {
+                message: format!("Pinned #{}: {rest}", items.len()),
+                items,
+            })
+        }
+        "remove" => {
+            let mut items = current.clone()?;
+            let index = rest
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=items.len()).contains(n))
+                .ok_or_else(|| format!("Usage: /pin remove <1-{}>", items.len()))?;
+            let removed = items.remove(index - 1);
+            Ok(PinAction::Save {
+                items,
+                message: format!("Removed pin #{index}: {removed}"),
+            })
+        }
+        _ => {
+            Err("Usage: /pin [list] | /pin add <instruction> | /pin remove <n> | /pin clear".into())
+        }
+    }
+}
+
+fn render_pins(items: &[String]) -> String {
+    if items.is_empty() {
+        return "No session pins. Add one with /pin add <instruction>.".into();
+    }
+    let mut output = String::from(
+        "Session pins (user-authored, re-sent to the model every turn; they do not change permissions):\n",
+    );
+    for (index, item) in items.iter().enumerate() {
+        output.push_str(&format!("\n{}. {item}", index + 1));
+    }
+    output
+}
+
+impl App {
+    pub(super) async fn update_session_pins(
+        &mut self,
+        server: &mut AppServerSession,
+        thread_id: ThreadId,
+        args: &str,
+    ) {
+        match self.session_pins_report(server, thread_id, args).await {
+            Ok(report) => self.chat_widget.add_info_message(report, None),
+            Err(error) => self
+                .chat_widget
+                .add_error_message(format!("Session pins: {error}")),
+        }
+    }
+
+    async fn session_pins_report(
+        &mut self,
+        server: &mut AppServerSession,
+        thread_id: ThreadId,
+        args: &str,
+    ) -> color_eyre::Result<String> {
+        let attachments = server.continuity_attachments(thread_id).await?;
+        let current = SessionConstraints::latest(
+            attachments
+                .iter()
+                .filter(|a| a.attachment_type == CONSTRAINTS_ATTACHMENT_TYPE)
+                .map(|a| &a.payload),
+        )
+        .map(|c| c.items);
+        match parse_pin_command(&current, args).map_err(color_eyre::eyre::Report::msg)? {
+            PinAction::List => current
+                .map(|items| render_pins(&items))
+                .map_err(color_eyre::eyre::Report::msg),
+            PinAction::Save { items, message } => {
+                let saved = server.save_session_constraints(thread_id, &items).await?;
+                Ok(format!(
+                    "{message}\nApplies from the next turn.\n\n{}",
+                    render_pins(&saved.items)
+                ))
+            }
+        }
+    }
+}
+
 fn render_context(r: &ContextInspection) -> String {
     let number = |v: Option<i64>| v.map_or_else(|| "unavailable".to_string(), |v| v.to_string());
+    let mut output = render_context_sizes(r, number);
+    if let Some(clm) = &r.clm {
+        output.push_str(&format!(
+            "\n\nCLM: {} (restricted: {}, paginated history: {}, searchable storage: {})\nExposed CLM tools: {}\nSaved notes: {} bytes\nLast rollover: {}\nServer: {} {}",
+            if clm.enabled { "enabled" } else { "disabled" },
+            clm.restricted,
+            clm.paginated_history,
+            clm.searchable_storage,
+            if clm.exposed_tools.is_empty() { "none".to_string() } else { clm.exposed_tools.join(", ") },
+            clm.notes_bytes,
+            clm.last_rollover.as_deref().unwrap_or("none in this process"),
+            clm.package_version,
+            clm.server_executable.as_deref().unwrap_or("unknown executable"),
+        ));
+    }
+    if r.supports_session_constraints {
+        output.push_str("\nSession pins: supported (/pin)");
+    }
+    output
+}
+
+fn render_context_sizes(r: &ContextInspection, number: impl Fn(Option<i64>) -> String) -> String {
     format!(
         "Context snapshot at completed turn {} ({} ms UTC)\nRuntime active tokens: {} (may include local runtime estimates)\nAuto-compact scope: {} / {}\nEffective context window: {}\nRemaining before limit: {}\n\nSerialized context sizes (bytes, NOT token counts):\nInstructions: {}\nHistory and tool calls: {}\nTool outputs: {}\nTool/MCP definitions: {}\n\nComponent byte sizes do not sum to runtime tokens. This snapshot is not live during a running turn.",
         r.turn_id,
@@ -205,4 +333,52 @@ fn render_context(r: &ContextInspection) -> String {
             |v| v.to_string()
         )
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    fn save(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn pin_commands_edit_the_stored_list() {
+        let current = Ok(save(&["a", "b"]));
+        assert_eq!(parse_pin_command(&current, ""), Ok(PinAction::List));
+        assert_eq!(parse_pin_command(&current, " list "), Ok(PinAction::List));
+        let Ok(PinAction::Save { items, .. }) = parse_pin_command(&current, "add  never publish ")
+        else {
+            panic!("add should save");
+        };
+        assert_eq!(items, save(&["a", "b", "never publish"]));
+        let Ok(PinAction::Save { items, .. }) = parse_pin_command(&current, "remove 1") else {
+            panic!("remove should save");
+        };
+        assert_eq!(items, save(&["b"]));
+        assert!(parse_pin_command(&current, "remove 3").is_err());
+        assert!(parse_pin_command(&current, "remove x").is_err());
+        assert!(parse_pin_command(&current, "add").is_err());
+        assert!(parse_pin_command(&current, "clear now").is_err());
+        assert!(parse_pin_command(&current, "bogus").is_err());
+    }
+
+    #[test]
+    fn clear_recovers_an_unreadable_pin_list_but_edits_do_not_guess() {
+        let broken: Result<Vec<String>, String> = Err("conflict".into());
+        assert_eq!(
+            parse_pin_command(&broken, "clear"),
+            Ok(PinAction::Save {
+                items: Vec::new(),
+                message: "Removed all session pins.".into()
+            })
+        );
+        assert_eq!(parse_pin_command(&broken, "add x"), Err("conflict".into()));
+        assert_eq!(
+            parse_pin_command(&broken, "remove 1"),
+            Err("conflict".into())
+        );
+    }
 }

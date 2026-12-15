@@ -1929,6 +1929,10 @@ pub(crate) enum AppEvent {
         thread_id: ThreadId,
         view: crate::slash_command::SlashCommand,
     },
+    UpdateSessionPins {
+        thread_id: ThreadId,
+        args: String,
+    },
     Handoff {
         thread_id: ThreadId,
     },

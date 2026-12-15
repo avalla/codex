@@ -351,6 +351,16 @@ impl ChatWidget {
                 self.input_queue.user_turn_pending_start = true;
                 self.app_event_tx.compact();
             }
+            SlashCommand::Pin => {
+                if let Some(thread_id) = self.thread_id {
+                    self.app_event_tx.send(AppEvent::UpdateSessionPins {
+                        thread_id,
+                        args: "list".into(),
+                    });
+                } else {
+                    self.add_error_message("Session is still starting.".into());
+                }
+            }
             SlashCommand::Checks | SlashCommand::Context | SlashCommand::Timeline => {
                 if let Some(thread_id) = self.thread_id {
                     self.app_event_tx.send(AppEvent::ShowContinuity {
@@ -820,6 +830,20 @@ impl ChatWidget {
             SlashCommand::Model if !trimmed.is_empty() => {
                 self.handle_model_command_args(trimmed);
                 self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+            }
+            SlashCommand::Pin => {
+                if self.blocks_direct_input || self.is_user_turn_pending_or_running() {
+                    self.add_error_message(
+                        "Wait for the current task to finish before changing session pins.".into(),
+                    );
+                } else if let Some(thread_id) = self.thread_id {
+                    self.app_event_tx.send(AppEvent::UpdateSessionPins {
+                        thread_id,
+                        args: trimmed.to_string(),
+                    });
+                } else {
+                    self.add_error_message("Session is still starting.".into());
+                }
             }
             SlashCommand::Compact => {
                 let Ok(keep_recent_turns) = trimmed.parse::<u32>() else {
@@ -1350,6 +1374,7 @@ impl ChatWidget {
             | SlashCommand::Diff
             | SlashCommand::App
             | SlashCommand::Rename
+            | SlashCommand::Pin
             | SlashCommand::Voice
             | SlashCommand::Recap
             | SlashCommand::TestApproval => QueueDrain::Continue,

@@ -8,6 +8,111 @@ use serde::Serialize;
 pub const HANDOFF_ATTACHMENT_TYPE: &str = "codex.handoff.v1";
 pub const VERIFICATION_ATTACHMENT_TYPE: &str = "codex.verification.v1";
 pub const CONTEXT_ATTACHMENT_TYPE: &str = "codex.context.v1";
+pub const CONSTRAINTS_ATTACHMENT_TYPE: &str = "codex.constraints.v1";
+
+/// User-authored session instructions, kept separate from model-authored notes.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SessionConstraints {
+    pub schema_version: u32,
+    pub revision: u64,
+    pub items: Vec<String>,
+}
+
+impl Default for SessionConstraints {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            revision: 0,
+            items: Vec::new(),
+        }
+    }
+}
+
+impl SessionConstraints {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.schema_version != 1
+            || self.items.len() > 16
+            || self
+                .items
+                .iter()
+                .any(|s| s.trim().is_empty() || s.len() > 1024)
+            || self.items.iter().map(String::len).sum::<usize>() > 8192
+        {
+            return Err(
+                "Session constraints allow at most 16 non-empty entries, 1024 UTF-8 bytes each and 8192 bytes total (schema version 1).",
+            );
+        }
+        Ok(())
+    }
+
+    /// Selects the highest stored revision. Only that revision must be valid and unique:
+    /// older (even malformed) revisions are superseded, so writing a newer revision always
+    /// recovers a thread. A payload whose revision cannot be read is an error because it
+    /// could be the newest one.
+    pub fn latest<'a>(
+        payloads: impl Iterator<Item = &'a serde_json::Value>,
+    ) -> Result<Self, String> {
+        let mut top: Vec<&serde_json::Value> = Vec::new();
+        let mut top_revision = 0;
+        for payload in payloads {
+            let revision = Self::revision_of(payload).ok_or_else(|| {
+                "A session constraints record has no readable revision; use /pin clear to replace it."
+                    .to_string()
+            })?;
+            if revision > top_revision {
+                top_revision = revision;
+                top.clear();
+            }
+            if revision == top_revision {
+                top.push(payload);
+            }
+        }
+        let mut latest: Option<Self> = None;
+        for payload in top {
+            let candidate: Self = serde_json::from_value(payload.clone()).map_err(|error| {
+                format!(
+                    "Invalid session constraints (revision {top_revision}): {error}; use /pin clear to replace them."
+                )
+            })?;
+            candidate.validate().map_err(str::to_string)?;
+            match &latest {
+                Some(existing) if existing != &candidate => {
+                    return Err("Conflicting session constraint revisions; no instructions were silently selected. Use /pin clear to replace them.".into());
+                }
+                _ => latest = Some(candidate),
+            }
+        }
+        Ok(latest.unwrap_or_default())
+    }
+
+    /// Revision for the next write: one above every readable stored revision, valid or not.
+    pub fn next_revision<'a>(payloads: impl Iterator<Item = &'a serde_json::Value>) -> u64 {
+        payloads
+            .filter_map(Self::revision_of)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    fn revision_of(payload: &serde_json::Value) -> Option<u64> {
+        payload.get("revision").and_then(serde_json::Value::as_u64)
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ClmInspection {
+    pub enabled: bool,
+    pub restricted: bool,
+    pub paginated_history: bool,
+    pub searchable_storage: bool,
+    pub notes_bytes: usize,
+    /// Actual router exposure from the last model step, not inferred from feature flags.
+    pub exposed_tools: Vec<String>,
+    pub last_rollover: Option<String>,
+    pub server_executable: Option<String>,
+    pub package_version: String,
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ContextInspection {
@@ -24,6 +129,10 @@ pub struct ContextInspection {
     pub serialized_tool_output_bytes: usize,
     /// Tool definitions are not included in raw conversation history.
     pub tool_definition_bytes: Option<usize>,
+    #[serde(default)]
+    pub clm: Option<ClmInspection>,
+    #[serde(default)]
+    pub supports_session_constraints: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -151,10 +260,14 @@ pub struct HandoffRecord {
     /// Runtime records copied from the source thread, never supplied by the recap model.
     #[serde(default)]
     pub verification_evidence: Vec<VerificationRecord>,
+    /// Copied from user-authored storage, never from the recap model.
+    #[serde(default)]
+    pub user_constraints: SessionConstraints,
 }
 
 impl HandoffRecord {
     pub fn validate(&self) -> Result<(), &'static str> {
+        self.user_constraints.validate()?;
         if self.schema_version != 1 {
             return Err("unsupported handoff version");
         }
@@ -197,6 +310,121 @@ impl HandoffRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn sample_handoff() -> HandoffRecord {
+        HandoffRecord {
+            schema_version: 1,
+            id: "handoff-1".into(),
+            source_thread_id: ThreadId::new(),
+            source_turn_revision: 1,
+            source_completed_turns: 1,
+            created_at_ms: 1,
+            cwd: "file:///workspace".into(),
+            model_state: HandoffState::default(),
+            summary: "summary".into(),
+            next_action: None,
+            verification_evidence: Vec::new(),
+            user_constraints: SessionConstraints::default(),
+        }
+    }
+
+    fn pins(revision: u64, items: &[&str]) -> serde_json::Value {
+        json!({ "schema_version": 1, "revision": revision, "items": items })
+    }
+
+    #[test]
+    fn session_constraints_latest_selects_highest_revision() {
+        let payloads = [pins(2, &["b"]), pins(3, &["c"]), pins(1, &["a"])];
+        let latest = SessionConstraints::latest(payloads.iter()).unwrap();
+        assert_eq!(latest.revision, 3);
+        assert_eq!(latest.items, vec!["c".to_string()]);
+        assert_eq!(SessionConstraints::next_revision(payloads.iter()), 4);
+        assert_eq!(
+            SessionConstraints::latest(std::iter::empty()).unwrap(),
+            SessionConstraints::default()
+        );
+        assert_eq!(SessionConstraints::next_revision(std::iter::empty()), 1);
+    }
+
+    #[test]
+    fn session_constraints_equal_revision_conflict_is_rejected_but_identical_copies_are_not() {
+        let conflict = [pins(2, &["a"]), pins(2, &["b"])];
+        assert!(SessionConstraints::latest(conflict.iter()).is_err());
+        let copies = [pins(2, &["a"]), pins(2, &["a"])];
+        assert_eq!(
+            SessionConstraints::latest(copies.iter()).unwrap().items,
+            vec!["a"]
+        );
+    }
+
+    #[test]
+    fn session_constraints_newer_revision_supersedes_broken_older_ones() {
+        let payloads = [
+            pins(1, &["a"]),
+            pins(1, &["b"]),
+            json!({ "schema_version": 9, "revision": 2, "items": [] }),
+            pins(3, &[]),
+        ];
+        assert_eq!(
+            SessionConstraints::latest(payloads.iter())
+                .unwrap()
+                .revision,
+            3
+        );
+        let broken_top = [pins(1, &["a"]), json!({ "revision": 2, "items": "x" })];
+        assert!(SessionConstraints::latest(broken_top.iter()).is_err());
+        assert_eq!(SessionConstraints::next_revision(broken_top.iter()), 3);
+        let unreadable = [pins(5, &["a"]), json!({ "items": [] })];
+        assert!(SessionConstraints::latest(unreadable.iter()).is_err());
+    }
+
+    #[test]
+    fn session_constraints_validation_limits() {
+        let valid = |items: Vec<String>| {
+            SessionConstraints {
+                schema_version: 1,
+                revision: 1,
+                items,
+            }
+            .validate()
+            .is_ok()
+        };
+        assert!(valid(vec!["x".repeat(1024)]));
+        assert!(!valid(vec!["x".repeat(1025)]));
+        assert!(!valid(vec!["  ".into()]));
+        assert!(valid(vec!["a".into(); 16]));
+        assert!(!valid(vec!["a".into(); 17]));
+        assert!(!valid(vec!["x".repeat(1000); 9]));
+        assert!(
+            !SessionConstraints {
+                schema_version: 2,
+                revision: 1,
+                items: Vec::new()
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn handoff_without_user_constraints_field_still_parses() {
+        let record = HandoffRecord {
+            user_constraints: SessionConstraints {
+                schema_version: 1,
+                revision: 4,
+                items: vec!["Never publish".into()],
+            },
+            ..sample_handoff()
+        };
+        let mut value = serde_json::to_value(&record).unwrap();
+        let back: HandoffRecord = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(back.user_constraints.items, vec!["Never publish"]);
+        value.as_object_mut().unwrap().remove("user_constraints");
+        let legacy: HandoffRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.user_constraints, SessionConstraints::default());
+        assert!(legacy.validate().is_ok());
+    }
 
     #[test]
     fn verification_detection_rejects_masked_failures() {

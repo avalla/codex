@@ -84,6 +84,11 @@ impl Session {
                 .await
         };
         let turn_context = step_context.turn.as_ref();
+        let constraints = self.load_session_constraints().await.map_err(|error| {
+            codex_protocol::error::CodexErr::Fatal(format!(
+                "Cannot load user-pinned session constraints: {error}"
+            ))
+        })?;
         let settings = &step_context.settings;
         let model_info = settings.model_info.as_ref();
         let model_messages = ResolvedModelMessages::from_model(model_info);
@@ -248,6 +253,10 @@ impl Session {
             guidance
         };
         world_state.add_section(ContextWindowGuidanceState::new(guidance));
+        world_state.add_section(crate::context::world_state::SessionConstraintsState(
+            constraints.items,
+        ));
+        crate::clm::record_tool_exposure(self, step_context).await;
         let realtime = &step_context.realtime;
         world_state.add_section(RealtimeState::new(
             realtime.active,

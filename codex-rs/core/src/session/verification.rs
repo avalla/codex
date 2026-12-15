@@ -18,6 +18,35 @@ struct PendingChecks {
 }
 
 impl Session {
+    pub(crate) async fn load_session_constraints(&self) -> anyhow::Result<SessionConstraints> {
+        let store = &self.services.thread_store;
+        if !store.supports_thread_attachments() {
+            return Ok(SessionConstraints::default());
+        }
+        // Read every page: the newest revision may sit beyond the first one.
+        let mut payloads = Vec::new();
+        let mut cursor = None;
+        for _ in 0..50 {
+            let page = store
+                .list_thread_attachments(ListThreadAttachmentsParams {
+                    thread_id: self.thread_id,
+                    cursor,
+                    limit: 100,
+                })
+                .await?;
+            payloads.extend(
+                page.attachments
+                    .into_iter()
+                    .filter(|a| a.attachment_type == CONSTRAINTS_ATTACHMENT_TYPE)
+                    .map(|a| a.payload),
+            );
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                return SessionConstraints::latest(payloads.iter()).map_err(anyhow::Error::msg);
+            }
+        }
+        anyhow::bail!("too many thread attachments to read session constraints")
+    }
     pub(super) async fn persist_context_inspection(&self, turn: &super::turn_context::TurnContext) {
         if !self.services.thread_store.supports_thread_attachments() {
             return;
@@ -67,6 +96,8 @@ impl Session {
             serialized_history_bytes: messages,
             serialized_tool_output_bytes: outputs,
             tool_definition_bytes: tools,
+            clm: Some(crate::clm::inspection(self, turn).await),
+            supports_session_constraints: true,
         };
         let result = async {
             self.services

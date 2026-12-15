@@ -3906,6 +3906,13 @@ impl App {
                     self.show_continuity(app_server, thread_id, view).await;
                 }
             }
+            AppEvent::UpdateSessionPins { thread_id, args } => {
+                if self.current_displayed_thread_id() == Some(thread_id) {
+                    if self.chat_widget.is_user_turn_pending_or_running() {
+                        self.chat_widget.add_error_message("Wait for the current task to finish before changing session pins.".into());
+                    } else { self.update_session_pins(app_server, thread_id, &args).await; }
+                }
+            }
             AppEvent::Handoff { thread_id } => {
                 if self.current_displayed_thread_id() == Some(thread_id) {
                     if self.chat_widget.is_user_turn_pending_or_running() {

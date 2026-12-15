@@ -491,6 +491,7 @@ impl App {
             summary: recap.summary,
             next_action: recap.next_action,
             verification_evidence: Vec::new(),
+            user_constraints: Default::default(),
         })
     }
 

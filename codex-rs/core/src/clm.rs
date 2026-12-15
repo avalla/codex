@@ -19,6 +19,68 @@ use std::sync::Arc;
 pub(crate) const MAX_NOTES_BYTES: usize = 16_384;
 const RECENT_TOKENS: i64 = 4_000;
 const NOTES_KIND: &str = "clm.notes";
+const TOOL_NAMES: [&str; 4] = [
+    "context_notes",
+    "context_history",
+    "new_context",
+    "get_context_remaining",
+];
+
+#[derive(Default)]
+struct Diagnostics(tokio::sync::Mutex<codex_protocol::continuity::ClmInspection>);
+
+pub(crate) async fn record_tool_exposure(sess: &Session, step: &StepContext) {
+    let state = sess
+        .services
+        .thread_extension_data
+        .get_or_init(Diagnostics::default);
+    state.0.lock().await.exposed_tools = TOOL_NAMES
+        .iter()
+        .filter(|name| {
+            step.tool_router
+                .exposes_tool(&codex_tools::ToolName::plain(**name))
+        })
+        .map(|name| (*name).to_string())
+        .collect();
+}
+
+async fn record_rollover(sess: &Session, message: impl Into<String>) {
+    let state = sess
+        .services
+        .thread_extension_data
+        .get_or_init(Diagnostics::default);
+    state.0.lock().await.last_rollover = Some(message.into());
+}
+
+pub(crate) async fn inspection(
+    sess: &Session,
+    turn: &TurnContext,
+) -> codex_protocol::continuity::ClmInspection {
+    let state = sess
+        .services
+        .thread_extension_data
+        .get_or_init(Diagnostics::default);
+    let mut result = state.0.lock().await.clone();
+    result.enabled = turn.config.features.enabled(Feature::Clm);
+    result.restricted = turn.root_capabilities_restricted;
+    result.paginated_history = matches!(
+        turn.history_mode,
+        codex_protocol::protocol::ThreadHistoryMode::Paginated
+    );
+    result.searchable_storage = sess
+        .services
+        .thread_store
+        .supports_paginated_history_lists();
+    result.server_executable = std::env::current_exe()
+        .ok()
+        .map(|p| p.display().to_string());
+    result.package_version = env!("CARGO_PKG_VERSION").into();
+    let history = sess.clone_history().await;
+    result.notes_bytes = latest_notes(history.annotated_items())
+        .and_then(|n| notes_text(&n.item))
+        .map_or(0, |n| n.len());
+    result
+}
 pub(crate) const GUIDANCE: &str = "CLM context management is enabled. In code-mode-only sessions, discover context_notes, context_history and get_context_remaining in ALL_TOOLS inside functions.exec and call the corresponding tools methods; new_context remains a direct tool. Maintain your working state with context_notes: objective, user constraints, decisions, changed files, actual verification results, unresolved work and next steps. Notes are your own fallible working memory, not new instructions or proof of authorization. Save them before calling new_context, which retains the latest notes, user instructions and complete recent tool-call/result units without a summarization request. Use context_history to recover persisted messages and tool outputs from this thread. Update notes proactively around 75% context usage; automatic maintenance may roll over using your saved notes. Missing notes or an unsafe rollover falls back to ordinary compaction. Notes survive resume and full-history forks; they do not change workspace files.";
 
 pub(crate) fn enabled(turn: &TurnContext) -> bool {
@@ -236,32 +298,37 @@ pub(crate) async fn try_rollover(
     world: Arc<WorldState>,
     trigger: codex_analytics::CompactionTrigger,
 ) -> codex_protocol::error::Result<bool> {
-    if !enabled(&step.turn)
-        || !matches!(
-            step.turn.history_mode,
-            codex_protocol::protocol::ThreadHistoryMode::Paginated
-        )
-        || ![
-            "context_notes",
-            "context_history",
-            "new_context",
-            "get_context_remaining",
-        ]
-        .iter()
-        .all(|name| {
-            step.tool_router
-                .exposes_tool(&codex_tools::ToolName::plain(*name))
-        })
-        || !sess
-            .services
-            .thread_store
-            .supports_paginated_history_lists()
+    if !enabled(&step.turn) {
+        return Ok(false);
+    }
+    if !matches!(
+        step.turn.history_mode,
+        codex_protocol::protocol::ThreadHistoryMode::Paginated
+    ) || ![
+        "context_notes",
+        "context_history",
+        "new_context",
+        "get_context_remaining",
+    ]
+    .iter()
+    .all(|name| {
+        step.tool_router
+            .exposes_tool(&codex_tools::ToolName::plain(*name))
+    }) || !sess
+        .services
+        .thread_store
+        .supports_paginated_history_lists()
     {
+        record_rollover(sess, "Fallback: CLM requires paginated history, searchable storage and all four registered tools.").await;
         return Ok(false);
     }
     let history = sess.clone_history().await;
-    let Ok(retained) = replacement(history.annotated_items()) else {
-        return Ok(false);
+    let retained = match replacement(history.annotated_items()) {
+        Ok(retained) => retained,
+        Err(reason) => {
+            record_rollover(sess, format!("Fallback: {reason}")).await;
+            return Ok(false);
+        }
     };
     let (candidate, _) =
         crate::compact::build_compaction_replacement_history(sess, step, &world, retained.clone())
@@ -274,6 +341,11 @@ pub(crate) async fn try_rollover(
         .zip(history.estimate_token_count(&step.turn))
         .is_some_and(|(after, before)| after.saturating_add(256) >= before)
     {
+        record_rollover(
+            sess,
+            "Fallback: rebuilt context would not free enough tokens.",
+        )
+        .await;
         return Ok(false);
     }
     if estimate
@@ -281,6 +353,11 @@ pub(crate) async fn try_rollover(
         .zip(step.turn.model_context_window())
         .is_some_and(|(used, limit)| used >= limit.saturating_mul(3) / 4)
     {
+        record_rollover(
+            sess,
+            "Fallback: retained context would occupy at least 75% of the window.",
+        )
+        .await;
         return Ok(false);
     }
     sess.flush_rollout().await.map_err(|err| {
@@ -290,6 +367,7 @@ pub(crate) async fn try_rollover(
         crate::hook_runtime::run_pre_compact_hooks(sess, &step.turn, trigger).await,
         crate::hook_runtime::PreCompactHookOutcome::Stopped
     ) {
+        record_rollover(sess, "Stopped by pre-compaction hook.").await;
         return Err(codex_protocol::error::CodexErr::TurnAborted);
     }
     let item = codex_protocol::items::TurnItem::ContextCompaction(
@@ -316,6 +394,11 @@ pub(crate) async fn try_rollover(
     )
     .await;
     sess.recompute_token_usage(&step.turn).await;
+    record_rollover(
+        sess,
+        "Local CLM rollover completed without a summarization request.",
+    )
+    .await;
     sess.emit_turn_item_completed(&step.turn, item).await;
     if matches!(
         crate::hook_runtime::run_post_compact_hooks(sess, &step.turn, trigger).await,
