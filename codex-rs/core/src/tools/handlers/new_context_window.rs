@@ -51,7 +51,7 @@ impl ToolExecutor<ToolInvocation> for NewContextWindowHandler {
                 ));
             }
 
-            if crate::clm::enabled(&invocation.turn) {
+            if crate::clm::enabled(&invocation.step_context.turn) {
                 let history = invocation.session.clone_history().await;
                 if !invocation
                     .session
@@ -59,7 +59,7 @@ impl ToolExecutor<ToolInvocation> for NewContextWindowHandler {
                     .thread_store
                     .supports_paginated_history_lists()
                     || !matches!(
-                        invocation.turn.history_mode,
+                        invocation.step_context.turn.history_mode,
                         codex_protocol::protocol::ThreadHistoryMode::Paginated
                     )
                 {
@@ -79,10 +79,13 @@ impl ToolExecutor<ToolInvocation> for NewContextWindowHandler {
                 }
             }
 
-            invocation.session.request_new_context_window().await;
+            invocation
+                .session
+                .request_new_context_window(&invocation.step_context.turn)
+                .await;
 
             Ok(boxed_tool_output(FunctionToolOutput::from_text(
-                if crate::clm::enabled(&invocation.turn) {
+                if crate::clm::enabled(&invocation.step_context.turn) {
                     "CLM rollover requested at the next safe tool boundary. Notes and complete recent tool units will be retained; if rollover cannot safely free space, ordinary compaction may be used.".into()
                 } else {
                     NEW_CONTEXT_WINDOW_MESSAGE.to_string()

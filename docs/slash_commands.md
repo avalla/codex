@@ -21,6 +21,17 @@ updates. Use `/plugins` to browse installed plugins.
 | `/timeline`  | Shows fork ancestry and handoff links, and lets you open a related chat.                                                                          |
 | `/compact N` | Summarizes older history in the current chat and keeps the last `N` complete user turns, including their tool history. Use a value from 1 to 100. |
 
+After a completed turn, `/context` also shows session input and output tokens,
+cached and uncached input, and the share of input served from cache. These
+cumulative counts are separate from the size of the active context window.
+
+The terminal warns once per turn after three consecutive live usage updates
+each report at least 16,000 input tokens with less than 10% cached. Duplicate
+totals and replayed events are ignored. Low reuse can also reflect fresh data
+or a provider that omits cache metrics. Check for repeated file reads and
+large tool outputs before deciding whether to compact. The warning uses
+local counters and never triggers compaction.
+
 Run `/handoff` after the current turn finishes. The original chat remains
 available through `/resume`. If you change chats, start another turn, or add a
 draft while the summary is being generated, Codex cancels the automatic transfer.

@@ -16,9 +16,7 @@ use crate::context::ContextualUserFragment;
 use crate::context::world_state::ActiveInputContext;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::WorldStateSnapshot;
-use crate::context::world_state::split_prefix_updates;
 use crate::context_manager::ContextManager;
-use crate::context_manager::updates::merge_world_state_updates;
 use crate::hook_runtime::PostCompactHookOutcome;
 use crate::hook_runtime::PreCompactHookOutcome;
 use crate::hook_runtime::run_post_compact_hooks;
@@ -46,6 +44,7 @@ use codex_analytics::CompactionTrigger;
 use codex_analytics::now_unix_seconds;
 use codex_async_utils::OrCancelExt;
 use codex_context_fragments::AnnotatedContent;
+use codex_context_fragments::RenderedFragment;
 use codex_context_fragments::set_annotated_content;
 use codex_context_fragments::truncate_annotated_text;
 use codex_history::CodexHarnessMetadata;
@@ -60,11 +59,10 @@ use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::ContentItemMetadata;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_rollout_trace::InferenceTraceContext;
-use codex_user_input::LocalImagePreparation;
-use codex_user_input::ResolvedUserInput;
 use codex_utils_output_truncation::approx_token_count;
 use tracing::error;
 
@@ -114,25 +112,37 @@ pub(crate) struct CompactedHistoryMetadata {
     pub(crate) reviewer_compaction_hash: Option<String>,
 }
 
-/// Renders the window prefix and ordinary context with their comparison baseline.
+pub(crate) fn new_compaction_item(sess: &Session) -> TurnItem {
+    TurnItem::ContextCompaction(ContextCompactionItem {
+        id: sess.context_ids.next_turn_item_id().to_string(),
+    })
+}
+
+/// Collect hints before advancing the window so a slow note lookup cannot
+/// publish the new ID while the old prompt is still in use.
 pub(crate) async fn build_compaction_replacement_history(
     sess: &Session,
     step_context: &StepContext,
     world_state: &WorldState,
     compacted_history: Vec<ResponseItemEnvelope>,
-) -> (Vec<ResponseItemEnvelope>, WorldStateSnapshot) {
-    let (updates, snapshot) = sess
-        .build_initial_context_with_world_state(step_context, world_state)
+) -> (
+    Vec<ResponseItemEnvelope>,
+    WorldStateSnapshot,
+    (u64, AutoCompactWindowIds),
+) {
+    let (prepared, snapshot) = sess
+        .prepare_initial_context(step_context, world_state)
         .await;
-    let (prefix, context) = split_prefix_updates(updates);
-    let context = merge_world_state_updates(context);
+    let (window_number, window_ids) = sess.advance_auto_compact_window().await;
+    let (prefix, context) = prepared.render(step_context, window_ids.clone());
     (
         assemble_compaction_history(compacted_history, prefix, context),
         snapshot,
+        (window_number, window_ids),
     )
 }
 
-fn assemble_compaction_history(
+pub(crate) fn assemble_compaction_history(
     compacted_history: Vec<ResponseItemEnvelope>,
     prefix: Vec<ResponseItem>,
     context: Vec<ResponseItem>,
@@ -156,20 +166,10 @@ pub(crate) async fn run_inline_auto_compact_task(
     reason: CompactionReason,
     phase: CompactionPhase,
 ) -> CodexResult<bool> {
-    let prompt = step_context
-        .turn
-        .config
-        .compact_prompt
-        .as_deref()
-        .unwrap_or(SUMMARIZATION_PROMPT)
-        .to_string();
-    let input = vec![ResolvedUserInput::text(prompt)];
-
     run_compact_task_inner(
         sess,
         step_context,
         replacement_step_context,
-        input,
         world_state,
         CompactionTurnMetadata::new(
             CompactionTrigger::Auto,
@@ -185,13 +185,11 @@ pub(crate) async fn run_compact_task(
     sess: Arc<Session>,
     step_context: Arc<StepContext>,
     world_state: Arc<WorldState>,
-    input: Vec<ResolvedUserInput>,
 ) -> CodexResult<()> {
     run_compact_task_inner(
         sess.clone(),
         Arc::clone(&step_context),
         step_context,
-        input,
         world_state,
         CompactionTurnMetadata::new(
             CompactionTrigger::Manual,
@@ -208,7 +206,6 @@ async fn run_compact_task_inner(
     sess: Arc<Session>,
     step_context: Arc<StepContext>,
     replacement_step_context: Arc<StepContext>,
-    input: Vec<ResolvedUserInput>,
     world_state: Arc<WorldState>,
     compaction_metadata: CompactionTurnMetadata,
 ) -> CodexResult<bool> {
@@ -245,7 +242,6 @@ async fn run_compact_task_inner(
         Arc::clone(&sess),
         step_context,
         replacement_step_context,
-        input,
         world_state,
         compaction_metadata,
     )
@@ -296,7 +292,6 @@ async fn run_compact_task_inner_impl(
     sess: Arc<Session>,
     step_context: Arc<StepContext>,
     replacement_step_context: Arc<StepContext>,
-    input: Vec<ResolvedUserInput>,
     world_state: Arc<WorldState>,
     compaction_metadata: CompactionTurnMetadata,
 ) -> CodexResult<String> {
@@ -304,14 +299,24 @@ async fn run_compact_task_inner_impl(
     let mut request = crate::hook_runtime::sampling::SamplingRequest::new(
         codex_hooks::SamplingKind::ForegroundCompaction,
     );
-    let compaction_item = TurnItem::ContextCompaction(ContextCompactionItem::new());
+    let compaction_item = new_compaction_item(&sess);
     let defer_start = sess.defer_compaction_start(&turn_context, compaction_metadata.phase());
     if !defer_start {
         sess.emit_turn_item_started(&turn_context, &compaction_item)
             .await;
     }
-    let (initial_input_for_turn, _) =
-        ResolvedUserInput::into_message(&input, LocalImagePreparation::Process);
+    let prompt = RenderedFragment::new(
+        "user",
+        AnnotatedContent::text(
+            turn_context
+                .config
+                .compact_prompt
+                .as_deref()
+                .unwrap_or(SUMMARIZATION_PROMPT),
+            ContentItemKind("compaction.prompt".to_string()),
+            ContentItemMetadata::harness(),
+        ),
+    );
 
     let mut history = sess.clone_history().await;
     let selective = turn_context
@@ -335,7 +340,7 @@ async fn run_compact_task_inner_impl(
     };
     let history_len_before_prompt = history.annotated_items().len();
     history.record_items(
-        &[initial_input_for_turn.into()],
+        &[prompt.into()],
         turn_context.model_info().truncation_policy.into(),
     );
     let prompt_item_count = history
@@ -369,7 +374,7 @@ async fn run_compact_task_inner_impl(
                 sess.services.image_store.as_ref(),
             )
             .await;
-        if budget_audio {
+        if budget_audio && crate::compact_audio::proactive_trimming_enabled(&turn_context) {
             crate::compact_audio::trim_request(&mut turn_input, &history.file_audio_durations);
         }
         let (mut turn_input, mut metadata): (Vec<_>, Vec<_>) = turn_input
@@ -396,6 +401,8 @@ async fn run_compact_task_inner_impl(
             base_instructions,
             prompt_cache_ttl: turn_context.prompt_cache_ttl,
             cyber_access_program: turn_context.cyber_access_program,
+            saved_program: turn_context.extension_data.get(),
+            retry_route: turn_context.extension_data.get(),
             ..Default::default()
         };
         let responses_metadata = sess
@@ -544,14 +551,14 @@ async fn run_compact_task_inner_impl(
             ));
         }
     }
-    let rendered = world_state.render_full_with_host_roster().await;
-    let (window_number, window_ids) = sess.advance_auto_compact_window().await;
-    let (updates, world_state_baseline) = sess
-        .assemble_initial_context(&replacement_step_context, rendered)
+    let (new_history, world_state_baseline, (window_number, window_ids)) =
+        build_compaction_replacement_history(
+            &sess,
+            &replacement_step_context,
+            &world_state,
+            new_history,
+        )
         .await;
-    let (prefix, context) = split_prefix_updates(updates);
-    let new_history =
-        assemble_compaction_history(new_history, prefix, merge_world_state_updates(context));
     if defer_start {
         sess.emit_turn_item_started(&turn_context, &compaction_item)
             .await;

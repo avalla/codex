@@ -45,7 +45,14 @@ impl App {
                 let Some(report) = report else {
                     return Ok("Context inspection is available after a turn completes in this build. No measured snapshot is available yet.".into());
                 };
-                Ok(render_context(&report))
+                let mut text = render_context(&report);
+                let usage = self.chat_widget.token_usage();
+                if !usage.is_zero() {
+                    text.push_str(&format!("\n\nSession tokens: {} input ({} cached, {} uncached), {} output. Cache hit rate: {:.1}%.",
+                        usage.input_tokens, usage.cached_input(), usage.non_cached_input(), usage.output_tokens,
+                        100.0 * usage.cached_input() as f64 / usage.input_tokens.max(1) as f64));
+                }
+                Ok(text)
             }
             SlashCommand::Checks => {
                 let mut records = attachments

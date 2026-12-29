@@ -60,6 +60,7 @@ impl ToolExecutor<ToolInvocation> for LanguageServerHandler {
             };
             let args: Args = super::parse_arguments(arguments)?;
             let server = invocation
+                .step_context
                 .turn
                 .config
                 .language_servers
@@ -67,17 +68,15 @@ impl ToolExecutor<ToolInvocation> for LanguageServerHandler {
                 .ok_or_else(|| {
                     FunctionCallError::RespondToModel("Unknown configured language server".into())
                 })?;
-            let environment = super::selected_executor(
-                &invocation.environments,
-                &invocation.step_context.environments,
-            )?;
+            let environment =
+                super::selected_executor(&invocation.environments, &invocation.step_context)?;
             let path = environment
                 .cwd()
                 .join(&args.path)
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
             let result = crate::language_server::query(
                 &invocation.session,
-                &invocation.turn,
+                &invocation.step_context.turn,
                 environment,
                 server,
                 &path,

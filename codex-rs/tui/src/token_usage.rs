@@ -102,3 +102,91 @@ impl fmt::Display for TokenUsage {
         )
     }
 }
+
+/// Only distinct live increases within one turn count toward a warning.
+#[derive(Default)]
+pub(crate) struct TokenMonitor {
+    turn_id: String,
+    last_total: i64,
+    consecutive: u8,
+    uncached: i64,
+    warned: bool,
+}
+
+impl TokenMonitor {
+    pub(crate) fn observe(&mut self, turn_id: &str, info: &TokenUsageInfo) -> Option<String> {
+        if self.turn_id != turn_id {
+            *self = Self {
+                turn_id: turn_id.to_owned(),
+                ..Self::default()
+            };
+        }
+        let total = info.total_token_usage.total_tokens;
+        if self.warned || total <= self.last_total {
+            return None;
+        }
+        self.last_total = total;
+        let usage = &info.last_token_usage;
+        if usage.input_tokens < 16_000
+            || usage.cached_input().saturating_mul(10) >= usage.input_tokens
+        {
+            self.consecutive = 0;
+            self.uncached = 0;
+            return None;
+        }
+        self.consecutive += 1;
+        self.uncached = self.uncached.saturating_add(usage.non_cached_input());
+        if self.consecutive < 3 {
+            return None;
+        }
+        self.warned = true;
+        Some(format!(
+            "Possible token waste: {} uncached input tokens across 3 consecutive requests with under 10% cache reuse. Check /context for large tool outputs or repeated reads. Consider /compact after this turn.",
+            format_with_separators(self.uncached)
+        ))
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::*;
+
+    fn usage(total: i64, cached: i64) -> TokenUsageInfo {
+        TokenUsageInfo {
+            total_token_usage: TokenUsage {
+                total_tokens: total,
+                ..Default::default()
+            },
+            last_token_usage: TokenUsage {
+                input_tokens: 16_000,
+                cached_input_tokens: cached,
+                ..Default::default()
+            },
+            model_context_window: None,
+        }
+    }
+
+    #[test]
+    fn token_monitor_warns_once_per_turn_and_ignores_duplicates() {
+        let mut monitor = TokenMonitor::default();
+        for total in [16_000, 16_000, 32_000] {
+            assert!(monitor.observe("a", &usage(total, 0)).is_none());
+        }
+        assert!(monitor.observe("a", &usage(48_000, 0)).is_some());
+        assert!(monitor.observe("a", &usage(64_000, 0)).is_none());
+        assert!(monitor.observe("b", &usage(80_000, 0)).is_none());
+    }
+
+    #[test]
+    fn token_monitor_resets_for_cache_hits_small_inputs_and_turn_changes() {
+        let mut monitor = TokenMonitor::default();
+        for (i, cached) in [0, 0, 1_600, 0, 0, 0, 0, 0].into_iter().enumerate() {
+            let mut info = usage((i as i64 + 1) * 16_000, cached);
+            if i == 5 {
+                info.last_token_usage.input_tokens = 15_999;
+            }
+            assert!(monitor.observe("a", &info).is_none());
+        }
+        assert!(monitor.observe("b", &usage(144_000, 0)).is_none());
+    }
+}

@@ -695,7 +695,7 @@ impl NetworkProxyState {
         &self.audit_metadata
     }
 
-    fn credential_broker(&self) -> CredentialBroker {
+    pub(crate) fn credential_broker(&self) -> CredentialBroker {
         self.credential_broker
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1060,6 +1060,23 @@ impl NetworkProxyState {
         self.install_config(&mut guard, new_state);
         info!("updated network proxy config state");
         Ok(())
+    }
+
+    /// Select requests to capture without resolving a statically allowed hostname.
+    /// The full policy check still runs before calling the reviewer or dialing.
+    pub(crate) async fn host_requires_review(&self, host: &str, port: u16) -> Result<bool> {
+        let host = Host::parse(host)?;
+        let decision = if crate::policy::is_local_literal(host.as_str()) {
+            // Apply local restrictions before buffering. Literals need no DNS lookup.
+            self.host_blocked(host.as_str(), port).await?
+        } else {
+            self.reload_if_needed().await?;
+            self.state
+                .read()
+                .await
+                .configured_host_decision(host.as_str())
+        };
+        Ok(decision == HostBlockDecision::Blocked(HostBlockReason::NotAllowed))
     }
 
     pub async fn host_blocked(&self, host: &str, port: u16) -> Result<HostBlockDecision> {

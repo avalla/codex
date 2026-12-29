@@ -332,9 +332,11 @@ pub(crate) async fn try_rollover(
             return Ok(false);
         }
     };
-    let (candidate, _) =
-        crate::compact::build_compaction_replacement_history(sess, step, &world, retained.clone())
-            .await;
+    // Estimate with the current IDs. Only a committed rollover may advance the window.
+    let (prepared, _) = sess.prepare_initial_context(step, &world).await;
+    let ids = sess.current_compact_window_ids().await;
+    let (prefix, context) = prepared.render(step, ids);
+    let candidate = crate::compact::assemble_compaction_history(retained.clone(), prefix, context);
     let mut estimate = history.clone();
     estimate.replace_annotated(candidate);
     // Count the rebuilt instruction prefix too; dropping and reinserting it is not savings.
@@ -376,8 +378,7 @@ pub(crate) async fn try_rollover(
         codex_protocol::items::ContextCompactionItem::new(),
     );
     sess.emit_turn_item_started(&step.turn, &item).await;
-    let (window_number, window_ids) = sess.advance_auto_compact_window().await;
-    let (candidate, baseline) =
+    let (candidate, baseline, (window_number, window_ids)) =
         crate::compact::build_compaction_replacement_history(sess, step, &world, retained).await;
     sess.replace_compacted_history(
         candidate,

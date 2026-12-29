@@ -32,9 +32,11 @@ fn preset_to_info(preset: &ModelPreset, priority: i32) -> ModelInfo {
         model_messages: Some(ModelMessages {
             apps: None,
             plugins: None,
+            async_compaction: None,
             content_filter_guidance: None,
             persistent_instructions: None,
             persistent_turn_budget: None,
+            persistent_cost_budget: None,
             tools: None,
             instructions_template: Some("base instructions".into()),
             approvals: None,
@@ -45,6 +47,7 @@ fn preset_to_info(preset: &ModelPreset, priority: i32) -> ModelInfo {
             token_budget: None,
             confirmation_policies: None,
             guardian_v2: None,
+            intelligent_ui_instructions: None,
         }),
         skill_catalog_layout: None,
         defer_skill_tools: None,
@@ -85,7 +88,9 @@ fn preset_to_info(preset: &ModelPreset, priority: i32) -> ModelInfo {
         multi_agent_tools_in_code_mode: None,
         code_mode_all_tools_schema: None,
         compress_skill_paths: None,
+        model_etag: None,
         pathless_host_skills: None,
+        injected_additional_context_keys: None,
     }
 }
 

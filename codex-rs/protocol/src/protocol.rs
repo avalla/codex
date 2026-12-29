@@ -11,6 +11,7 @@ use std::ops::Mul;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -38,6 +39,7 @@ use crate::dynamic_tools::DynamicToolSpec;
 use crate::error::Result as CodexResult;
 use crate::items::AgentMessageDelivery;
 use crate::items::AsyncUserInputQuestion;
+use crate::items::MessageFileEnvironment;
 use crate::items::TurnItem;
 use crate::mcp::CallToolResult;
 use crate::mcp::RequestId;
@@ -1647,6 +1649,9 @@ pub enum EventMsg {
 
     McpToolCallBegin(McpToolCallBeginEvent),
 
+    /// Transient progress for an existing MCP tool call.
+    McpToolCallProgress(McpToolCallProgressEvent),
+
     McpToolCallEnd(McpToolCallEndEvent),
 
     WebSearchBegin(WebSearchBeginEvent),
@@ -2293,6 +2298,11 @@ pub struct AgentMessageContentDeltaEvent {
     pub turn_id: String,
     pub item_id: String,
     pub delta: String,
+    /// Lets App Server withhold raw source even if it missed the item start.
+    #[serde(skip)]
+    #[ts(skip)]
+    #[schemars(skip)]
+    pub content_format: Option<crate::items::AgentMessageFormat>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
@@ -2959,6 +2969,9 @@ pub struct AgentMessageEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub questions: Option<Vec<AsyncUserInputQuestion>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub file_environment: Option<MessageFileEnvironment>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -2986,7 +2999,7 @@ pub struct UserMessageEvent {
     /// to replay in legacy UI history events and correspond to images sent to
     /// the model.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub images: Option<Vec<String>>,
+    pub images: Option<Vec<Arc<str>>>,
     /// Detail hints for `images`, indexed in parallel. Missing entries imply
     /// default image detail behavior.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3182,6 +3195,13 @@ pub struct McpToolCallBeginEvent {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS, PartialEq)]
+pub struct McpToolCallProgressEvent {
+    pub call_id: String,
+    pub turn_id: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS, PartialEq)]
 pub struct McpToolCallEndEvent {
     /// Identifier for the corresponding McpToolCallBegin that finished.
     pub call_id: String,
@@ -3278,6 +3298,9 @@ pub struct ImageGenerationBeginEvent {
 #[serde_as]
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct ImageGenerationEndEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub saved_path_uri: Option<Box<codex_utils_path_uri::EnvironmentPathUri>>,
     pub call_id: String,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3291,9 +3314,14 @@ pub struct ImageGenerationEndEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub failure: Option<ImageGenerationFailure>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub saved_path: Option<AbsolutePathBuf>,
+    #[serde(
+        default,
+        deserialize_with = "codex_extension_items::image_generation::deserialize_saved_image_path",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<AbsolutePathBuf>")]
+    #[ts(as = "Option<AbsolutePathBuf>", optional)]
+    pub saved_path: Option<LegacyAppPathString>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<_>", optional)]
     pub input_images: Vec<ImageGenerationInputImage>,
@@ -3702,6 +3730,9 @@ pub struct SessionMeta {
     pub subagent_history_start_ordinal: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multi_agent_version: Option<MultiAgentVersion>,
+    /// Whether this session uses short environment IDs. Older sessions keep registered IDs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short_environment_ids: bool,
     /// Initial context-window identity for consumers that tail rollout JSONL before compaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<SessionContextWindow>,
@@ -3739,6 +3770,7 @@ impl Default for SessionMeta {
             history_base: None,
             subagent_history_start_ordinal: None,
             multi_agent_version: None,
+            short_environment_ids: false,
             context_window: None,
         }
     }
@@ -4187,6 +4219,9 @@ pub struct ExecCommandEndEvent {
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct ViewImageToolCallEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment_id: Option<String>,
     /// Identifier for the originating tool call.
     pub call_id: String,
     /// Filesystem path resolved for the selected environment.
@@ -4262,6 +4297,9 @@ pub struct StreamInfoEvent {
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct PatchApplyBeginEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment_cwd: Option<codex_utils_path_uri::RegisteredPath>,
     /// Identifier so this can be paired with the PatchApplyEnd event.
     pub call_id: String,
     /// Turn ID that this patch belongs to.
@@ -4271,19 +4309,25 @@ pub struct PatchApplyBeginEvent {
     /// If true, there was no ApplyPatchApprovalRequest for this patch.
     pub auto_approved: bool,
     /// The changes to be applied.
-    pub changes: HashMap<PathBuf, FileChange>,
+    pub changes: HashMap<String, FileChange>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct PatchApplyUpdatedEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment_cwd: Option<codex_utils_path_uri::RegisteredPath>,
     /// Identifier for the originating `apply_patch` tool call.
     pub call_id: String,
     /// Structured file changes parsed from the model-generated patch input so far.
-    pub changes: HashMap<PathBuf, FileChange>,
+    pub changes: HashMap<String, FileChange>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct PatchApplyEndEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment_cwd: Option<codex_utils_path_uri::RegisteredPath>,
     /// Identifier for the PatchApplyBegin that finished.
     pub call_id: String,
     /// Turn ID that this patch belongs to.
@@ -4298,7 +4342,7 @@ pub struct PatchApplyEndEvent {
     pub success: bool,
     /// The changes that were applied (mirrors PatchApplyBeginEvent::changes).
     #[serde(default)]
-    pub changes: HashMap<PathBuf, FileChange>,
+    pub changes: HashMap<String, FileChange>,
     /// Completion status for this patch application.
     pub status: PatchApplyStatus,
 }
@@ -5921,7 +5965,7 @@ mod tests {
                 id: "ig-1".into(),
                 status: "in_progress".into(),
                 revised_prompt: None,
-                result: String::new(),
+                result: Arc::default(),
                 saved_path: None,
             }),
             started_at_ms: 0,
@@ -5942,9 +5986,10 @@ mod tests {
             turn_id: "turn-1".into(),
             started_at_ms: 0,
             item: TurnItem::FileChange(FileChangeItem {
+                environment_cwd: None,
                 id: "patch-1".into(),
                 changes: [(
-                    PathBuf::from("new.txt"),
+                    "new.txt".into(),
                     FileChange::Add {
                         content: "hello".into(),
                     },
@@ -5965,7 +6010,7 @@ mod tests {
                 assert_eq!(event.call_id, "patch-1");
                 assert_eq!(event.turn_id, "turn-1");
                 assert!(event.auto_approved);
-                assert!(event.changes.contains_key(&PathBuf::from("new.txt")));
+                assert!(event.changes.contains_key("new.txt"));
             }
             _ => panic!("expected PatchApplyBegin event"),
         }
@@ -6048,11 +6093,11 @@ mod tests {
                 assert_eq!(
                     event.image,
                     GeneratedImageRef::Inline {
-                        result: "Zm9v".to_string(),
+                        result: Arc::from("Zm9v"),
                     }
                 );
                 assert_eq!(
-                    event.saved_path.as_ref().map(AbsolutePathBuf::as_path),
+                    event.saved_path.as_ref().map(LegacyAppPathString::as_path),
                     Some(test_path_buf("/tmp/ig-1.png").as_path())
                 );
             }
@@ -6069,9 +6114,10 @@ mod tests {
             started_at_ms: Some(0),
             completed_at_ms: 0,
             item: TurnItem::FileChange(FileChangeItem {
+                environment_cwd: None,
                 id: "patch-1".into(),
                 changes: [(
-                    PathBuf::from("new.txt"),
+                    "new.txt".into(),
                     FileChange::Add {
                         content: "hello".into(),
                     },
@@ -6094,7 +6140,7 @@ mod tests {
                 assert_eq!(event.stdout, "Done!");
                 assert!(event.success);
                 assert_eq!(event.status, PatchApplyStatus::Completed);
-                assert!(event.changes.contains_key(&PathBuf::from("new.txt")));
+                assert!(event.changes.contains_key("new.txt"));
             }
             _ => panic!("expected PatchApplyEnd event"),
         }
@@ -6597,7 +6643,7 @@ mod tests {
         assert_eq!(event.message, "hello");
         assert_eq!(
             event.images,
-            Some(vec!["https://example.com/image.png".to_string()])
+            Some(vec![Arc::from("https://example.com/image.png")])
         );
         assert_eq!(event.image_details, Vec::<Option<ImageDetail>>::new());
         assert_eq!(event.file_ids, None);
@@ -6619,7 +6665,7 @@ mod tests {
         let mut item = UserMessageItem::new(&[
             crate::user_input::UserInput::Image {
                 image: crate::models::ImageReference::Inline {
-                    image_url: "https://example.com/first.png".to_string(),
+                    image_url: Arc::from("https://example.com/first.png"),
                 },
                 detail: Some(ImageDetail::Original),
             },
@@ -6631,7 +6677,7 @@ mod tests {
             },
             crate::user_input::UserInput::Image {
                 image: crate::models::ImageReference::Inline {
-                    image_url: "https://example.com/second.png".to_string(),
+                    image_url: Arc::from("https://example.com/second.png"),
                 },
                 detail: None,
             },
@@ -6663,8 +6709,8 @@ mod tests {
         assert_eq!(
             event.images,
             Some(vec![
-                "https://example.com/first.png".to_string(),
-                "https://example.com/second.png".to_string(),
+                Arc::from("https://example.com/first.png"),
+                Arc::from("https://example.com/second.png"),
             ])
         );
         assert_eq!(event.client_id, Some("client-message-1".to_string()));

@@ -232,6 +232,7 @@ impl ChatWidget {
             windows_sandbox_elevated_setup_complete: false,
             token_info: None,
             token_usage_pending: false,
+            token_monitor: Default::default(),
             rate_limit_snapshots_by_limit_id: BTreeMap::new(),
             provider_usage_unavailable_for: None,
             inherited_quota_provider: None,
@@ -297,8 +298,8 @@ impl ChatWidget {
             plugins_cache: PluginsCacheState::default(),
             plugin_account_generation: ConnectorScopeGeneration::default(),
             pending_plugin_mentions_refresh: None,
-            pending_cloud_skills_refresh: None,
             plugins_fetch_state: PluginListFetchState::default(),
+            pending_plugin_choices: Vec::new(),
             plugin_remote_sections_loading: false,
             plugin_remote_sections_loaded: false,
             plugin_remote_section_errors: Vec::new(),
@@ -361,6 +362,7 @@ impl ChatWidget {
             pending_notification: None,
             quit_shortcut_expires_at: None,
             has_alternate_backend: false,
+            has_local_app_server: true,
             new_backend_label: None,
             cloud_environment_name: None,
             quick_dial_menu: false,
@@ -443,9 +445,7 @@ impl ChatWidget {
         widget
             .bottom_pane
             .set_connectors_enabled(widget.connectors_enabled());
-        widget
-            .bottom_pane
-            .set_token_activity_command_enabled(widget.has_codex_backend_auth);
+        widget.sync_usage_command_enabled();
         widget.refresh_status_surfaces();
 
         widget

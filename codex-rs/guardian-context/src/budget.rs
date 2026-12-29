@@ -194,6 +194,7 @@ impl ElasticBudgetConfig {
             (Section::TranscriptTools, 10_000, 1_000),
             (Section::RootConversationMessages, 16_000, 1_000),
             (Section::NodeReplEvidence, 12_000, 6_000),
+            (Section::PreviousReviews, 8_000, 1_000),
         ] {
             let limits =
                 ElasticSectionLimits::new(total, entry)?.with_max_total_section_tokens(total)?;
@@ -204,7 +205,6 @@ impl ElasticBudgetConfig {
             (Section::TrustedUserAnswers, 8_000, 8_000),
             (Section::SenderUserMessages, 8_000, 8_000),
             (Section::PlannedAction, 4_000, 4_000),
-            (Section::PreviousReviews, 8_000, 8_000),
             (Section::TrustedTools, 2_000, 2_000),
             (Section::TrustedSkills, 2_000, 2_000),
             (Section::TranscriptImages, 20_000, 9_000),
@@ -638,12 +638,19 @@ impl ByteCount {
         Self::measure(|counter| serde_json::to_writer(counter, item))
     }
 
-    pub(super) fn measure(serialize: impl FnOnce(&mut Self) -> serde_json::Result<()>) -> usize {
+    pub(super) fn measure<E>(serialize: impl FnOnce(&mut Self) -> Result<(), E>) -> usize {
         let mut count = Self::default();
         if serialize(&mut count).is_err() {
             return usize::MAX;
         }
         count.0
+    }
+}
+
+impl std::fmt::Write for ByteCount {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0 = self.0.saturating_add(text.len());
+        Ok(())
     }
 }
 

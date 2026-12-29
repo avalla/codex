@@ -31,6 +31,7 @@ use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolExposure;
 use codex_tools::default_namespace_description;
+use codex_utils_string::serialized_json_bytes;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -44,10 +45,8 @@ use crate::catalog::SkillSourceLocation;
 use crate::sources::SkillProviders;
 use crate::state::SkillsSessionState;
 use crate::state::SkillsThreadState;
-use crate::step_state::HostReads;
 use crate::step_state::SkillToolAuthoritySelector;
 use crate::step_state::SkillsStepState;
-use crate::telemetry::ActiveSkillTurnMetrics;
 use crate::telemetry::SkillTurnMetrics;
 
 mod installations;
@@ -80,7 +79,7 @@ pub(crate) fn skill_tools(
     let mcp_resources = session_store
         .get::<SkillsSessionState>()
         .and_then(|state| state.mcp_resources.clone());
-    let analytics = SkillAnalytics::from_stores(session_store, thread_store);
+    let analytics = SkillAnalytics::from_stores(session_store, thread_store, step_store);
     let metrics = step_store
         .get::<Arc<dyn ExtensionMetrics>>()
         .map(|metrics| Arc::clone(metrics.as_ref()));
@@ -140,6 +139,7 @@ impl SkillAnalytics {
     pub(crate) fn from_stores(
         session_store: &ExtensionData,
         thread_store: &ExtensionData,
+        invocation_store: &ExtensionData,
     ) -> Option<Self> {
         let client = session_store.get::<AnalyticsEventsClient>()?;
         let originator = thread_store.get::<ThreadOriginator>()?;
@@ -150,13 +150,7 @@ impl SkillAnalytics {
             metrics: session_store
                 .get::<SkillsSessionState>()
                 .and_then(|state| state.extension_metrics.clone()),
-            // Code-mode callbacks retain these tools after another turn becomes active.
-            turn_metrics: thread_store
-                .get_or_init(ActiveSkillTurnMetrics::default)
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .upgrade(),
+            turn_metrics: invocation_store.get::<SkillTurnMetrics>(),
             thread_id: thread_store.level_id().to_string(),
             product_client_id: originator.0.clone(),
         })
@@ -246,12 +240,16 @@ struct SkillToolContext {
     step_state: Arc<SkillsStepState>,
 }
 
+enum PackageLookup<'a> {
+    Read(Option<&'a InstallationSource>),
+    Installations,
+}
+
 impl SkillToolContext {
     fn matching_packages<'a>(
         &'a self,
         package: &SkillLocator,
-        reads: Option<&HostReads>,
-        source: Option<&InstallationSource>,
+        lookup: PackageLookup<'_>,
     ) -> Result<Vec<(&'a SkillCatalogEntry, SkillSourceLocation)>, FunctionCallError> {
         let catalog = &self.step_state.catalog.merged;
         let matching_entries = |resolved_package: &str, alias_source: Option<&SkillSourceKind>| {
@@ -281,14 +279,20 @@ impl SkillToolContext {
             return Ok(resolved.map_or_else(Vec::new, |id| matching_entries(&id, Some(source))));
         }
 
+        let for_read = matches!(lookup, PackageLookup::Read(_));
+        let host_reads = for_read && self.step_state.host_reads.is_some();
         let mut named = catalog
             .entries
             .iter()
-            .filter(|entry| entry.is_model_visible())
+            .filter(|entry| entry.enabled)
             .filter(|entry| {
+                // An unlisted skill is still readable by its exact name, just like its package ID.
+                if !entry.prompt_visible {
+                    return for_read && entry.name == locator;
+                }
                 entry.name == locator
                     || listed_name(&entry.name) == locator
-                    || (reads.is_some() && entry.prompt_name.as_deref() == Some(locator))
+                    || (host_reads && entry.prompt_name.as_deref() == Some(locator))
             })
             .filter_map(|entry| {
                 entry.source_locations().find_map(|source| {
@@ -298,13 +302,9 @@ impl SkillToolContext {
             })
             .collect::<Vec<_>>();
         // Only names can address host packages. Their internal IDs are native paths.
-        if reads.is_some()
-            && let Some(host) = &self.step_state.host_catalog
-        {
+        if host_reads && let Some(host) = &self.step_state.host_catalog {
             for entry in &host.entries {
-                if entry.authority.kind != SkillSourceKind::Host
-                    || !self.step_state.is_skill_visible(entry)
-                {
+                if entry.authority.kind != SkillSourceKind::Host || !entry.enabled {
                     continue;
                 }
                 if entry.name == locator
@@ -316,8 +316,8 @@ impl SkillToolContext {
         }
         // A merged package may match through an installation other than its primary source.
         if named.len() > 1
-            && reads.is_some()
-            && let Some(filter) = source
+            && host_reads
+            && let PackageLookup::Read(Some(filter)) = lookup
         {
             named.retain(|(entry, _)| {
                 entry
@@ -325,13 +325,21 @@ impl SkillToolContext {
                     .any(|location| filter.matches(&location))
             });
         }
+        // A hidden skill must not make a name advertised by the prompt or skills.list ambiguous.
+        if named.len() > 1
+            && named
+                .iter()
+                .any(|(entry, _)| self.step_state.is_skill_visible(entry))
+        {
+            named.retain(|(entry, _)| self.step_state.is_skill_visible(entry));
+        }
         // Separate environments can each have an installation of the same package.
         if let Some(((_, first), rest)) = named.split_first()
             && rest.iter().any(|(_, source)| {
                 source.authority != first.authority || source.package != first.package
             })
         {
-            if reads.is_some() {
+            if host_reads {
                 let mut seen = HashSet::new();
                 let choices = named
                     .iter()
@@ -489,10 +497,6 @@ fn is_bounded_handle(value: &str, max_bytes: usize) -> bool {
     !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
 }
 
-fn pagination_cursor(value: &(impl Hash + ?Sized), offset: usize) -> String {
-    format!("{:016x}:{offset}", value_fingerprint(value))
-}
-
 fn parse_pagination_cursor(
     cursor: Option<&str>,
     value: &(impl Hash + ?Sized),
@@ -518,9 +522,7 @@ fn value_fingerprint(value: &(impl Hash + ?Sized)) -> u64 {
 }
 
 fn serialized_len(value: &impl Serialize) -> Result<usize, FunctionCallError> {
-    serde_json::to_vec(value)
-        .map(|value| value.len())
-        .map_err(|err| FunctionCallError::Fatal(err.to_string()))
+    serialized_json_bytes(value).map_err(|err| FunctionCallError::Fatal(err.to_string()))
 }
 
 fn skill_json_output<T: Serialize>(

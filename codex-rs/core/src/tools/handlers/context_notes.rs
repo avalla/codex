@@ -71,7 +71,7 @@ fn spec(
 fn arguments<T: serde::de::DeserializeOwned>(
     invocation: &ToolInvocation,
 ) -> Result<T, FunctionCallError> {
-    if !crate::clm::enabled(&invocation.turn) {
+    if !crate::clm::enabled(&invocation.step_context.turn) {
         return Err(FunctionCallError::RespondToModel(
             "CLM is not enabled for this thread.".into(),
         ));
@@ -130,8 +130,8 @@ impl ToolExecutor<ToolInvocation> for ContextNotesHandler {
                 invocation
                     .session
                     .record_conversation_items(
-                        &invocation.turn,
-                        invocation.turn.model_info(),
+                        &invocation.step_context.turn,
+                        &invocation.step_context.settings.model_info,
                         &[item],
                     )
                     .await;
@@ -258,17 +258,18 @@ impl ToolExecutor<ToolInvocation> for ContextHistoryHandler {
                         .items
                         .into_iter()
                         .map(|item| {
-                            let text = String::from_utf8_lossy(&item.item_json);
+                            let text = serde_json::to_string(&item.payload)
+                                .map_err(|error| error.to_string())?;
                             let start = text
                                 .ceil_char_boundary(args.offset_bytes.unwrap_or(0).min(text.len()));
                             let end = text
                                 .floor_char_boundary(start.saturating_add(8_000).min(text.len()));
-                            json!({"turn_id":item.turn_id,"item_id":item.item_id,
+                            Ok(json!({"turn_id":item.turn_id,"item_id":item.item_id,
                                 "transcript":&text[start..end], "offset_bytes":start,
                                 "next_offset_bytes":(end < text.len()).then_some(end),
-                            })
+                            }))
                         })
-                        .collect::<Vec<_>>();
+                        .collect::<Result<Vec<_>, String>>()?;
                     Ok(json!({"items":items,"next_cursor":page.next_cursor}))
                 }
             })
@@ -306,8 +307,7 @@ mod tests {
         let turn = Arc::new(turn);
         ToolInvocation {
             session: Arc::new(session),
-            step_context: StepContext::for_test(Arc::clone(&turn)),
-            turn,
+            step_context: StepContext::for_test(turn),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
             call_id: "notes-test".into(),
