@@ -1,3 +1,35 @@
+# Avalla’s Codex CLI fork
+
+This independent fork of [OpenAI Codex](https://github.com/openai/codex) helps
+you resume long coding sessions. Use `/handoff` to carry work into a new chat,
+`/checks` to see which verification results still apply, and `/compact N` to
+keep the last N complete turns while summarizing older history.
+[Session continuity](docs/session-continuity-implementation.md) covers the
+commands and [CLM](docs/clm.md) explains optional notes and history recovery.
+
+## Token benchmarks
+
+We compared the official CLI 0.177.4 with an experimental **Lite** build
+with CLM enabled. The figures below estimate tokens across all requests
+in each synthetic task, using a local simulated model.
+
+| Task | Official | Lite + CLM | Change |
+| --- | ---: | ---: | ---: |
+| One short file | 17,521 | 18,299 | +4.4% |
+| One log with unique lines | 19,598 | 20,385 | +4.0% |
+| Eight repetitive logs with an error in each | 135,917 | 89,208 | −34.4% |
+
+Lite folds consecutive identical lines before truncating long output. It
+kept all eight error markers in every run. Short tasks still pay for CLM
+instructions and tool definitions. These estimates do not measure API
+charges or savings on real projects.
+
+[Full results, raw samples and reproduction steps](docs/token-benchmark.md)
+cover both experimental builds. The results apply to the tested binaries,
+not the default branch. The installation instructions below install upstream Codex.
+
+---
+
 <p align="center"><strong>Codex CLI</strong> is a coding agent from OpenAI that runs locally on your computer.
 <p align="center">
   <img src="https://github.com/openai/codex/blob/main/.github/codex-cli-splash.png" alt="Codex CLI splash" width="80%" />
@@ -9,7 +41,7 @@ If you want Codex in your code editor (VS Code, Cursor, Windsurf), <a href="http
 
 ---
 
-## Quickstart
+## Upstream quickstart
 
 ### Installing and running Codex CLI
 
@@ -74,6 +106,7 @@ You can also use Codex with an API key, but this requires [additional setup](htt
 ## Docs
 
 - [**Codex Documentation**](https://developers.openai.com/codex)
+- [**Token benchmarks**](./docs/token-benchmark.md)
 - [**Session continuity in this fork**](./docs/session-continuity-implementation.md)
 - [**Contributing**](./docs/contributing.md)
 - [**Installing & building**](./docs/install.md)

@@ -5,6 +5,9 @@ history, context inspection, timeline navigation, and selective compaction.
 See [Slash commands](slash_commands.md#session-continuity-in-this-fork) for
 usage and the [roadmap](session-continuity-roadmap.md) for planned work.
 
+See the [token benchmarks](token-benchmark.md) for measurements of experimental
+CLM builds on short tasks and repeated log reads.
+
 ## Language server requests
 
 See [Configuration](config.md#language-servers-in-this-fork) to register a
