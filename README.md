@@ -7,6 +7,8 @@ keep the last N complete turns while summarizing older history.
 [Session continuity](docs/session-continuity-implementation.md) covers the
 commands and [CLM](docs/clm.md) explains optional notes and history recovery.
 
+[Compare this fork with OpenAI Codex](docs/fork-comparison.md)
+
 ## Token benchmarks
 
 We compared the official CLI 0.177.4 with an experimental **Lite** build
